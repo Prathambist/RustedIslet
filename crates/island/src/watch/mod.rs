@@ -1,0 +1,8 @@
+//! Everything Windows tells the island. Each posts a message to the window, which alone changes state.
+
+pub mod devices;
+pub mod front;
+pub mod media;
+pub mod notices;
+pub mod sound;
+pub mod volume;

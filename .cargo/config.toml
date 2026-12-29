@@ -1,0 +1,3 @@
+# Without this, a MinGW on PATH supplies its own startup files and every program crashes at launch.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

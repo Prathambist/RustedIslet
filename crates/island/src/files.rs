@@ -1,0 +1,101 @@
+//! The settings file, in `%AppData%\RustedIslet`. It starts as a copy of Islet's, which is only read.
+
+use islet_core::settings::{Change, Settings, change};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const NAME: &str = "settings.json";
+
+pub fn settings() -> Settings {
+    let found = folder().and_then(|folder| {
+        let text = load(&folder);
+        text.or_else(|| {
+            let islets = fs::read_to_string(folder.with_file_name("Islet").join(NAME)).ok()?;
+            Settings::read(&islets)?;
+            // If it can't be written now, it's copied again next time.
+            let _ = write(&folder.join(NAME), &islets);
+            Some(islets)
+        })
+    });
+    let found = found.and_then(|text| Settings::read(&text));
+    found.or_else(|| Settings::read("{}")).expect("an empty object is always settings")
+}
+
+/// Changes the file as it is now, so nothing edited meanwhile is lost, and returns what it says.
+pub fn save(what: Change) -> Option<Settings> {
+    let folder = folder()?;
+    let text = change(&load(&folder).unwrap_or_else(|| "{}".into()), what)?;
+    // If it can't be written, the change still counts until the island closes.
+    let _ = write(&folder.join(NAME), &text);
+    Settings::read(&text)
+}
+
+const TIMER: &str = "timer.json";
+
+/// Keeps the timer for when the island starts again, or forgets it.
+pub fn save_timer(saved: Option<&str>) {
+    let Some(file) = folder().map(|f| f.join(TIMER)) else { return };
+    // If it can't be written, the timer only counts until the island closes.
+    let _ = match saved {
+        // Written over, as an old one is worth nothing.
+        Some(text) => fs::write(file, text),
+        None => fs::remove_file(file),
+    };
+}
+
+pub fn timer() -> Option<String> {
+    fs::read_to_string(folder()?.join(TIMER)).ok()
+}
+
+/// Another folder can be named for testing.
+fn folder() -> Option<PathBuf> {
+    let other = std::env::var_os("RUSTEDISLET_DATA").map(PathBuf::from);
+    other.or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("RustedIslet")))
+}
+
+/// The file's text, or its backup's. One that can't be read is kept aside, not saved over.
+fn load(folder: &Path) -> Option<String> {
+    let file = folder.join(NAME);
+    let read = |file: &Path| fs::read_to_string(file).ok().filter(|text| Settings::read(text).is_some());
+    read(&file).or_else(|| {
+        let _ = fs::rename(&file, file.with_extension("json.unreadable"));
+        read(&file.with_extension("json.bak"))
+    })
+}
+
+/// Written beside the old one first, so a crash can't leave half a file.
+fn write(file: &Path, text: &str) -> io::Result<()> {
+    fs::create_dir_all(file.parent().unwrap_or(file))?;
+    let (new, old) = (file.with_extension("json.tmp"), file.with_extension("json.bak"));
+    let mut out = File::create(&new)?;
+    out.write_all(text.as_bytes())?;
+    out.sync_all()?;
+    drop(out);
+    if file.exists() {
+        fs::rename(file, old)?;
+    }
+    fs::rename(new, file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_file_is_kept_and_its_backup_used() {
+        let folder = std::env::temp_dir().join(format!("rustedislet-test-{}", std::process::id()));
+        let file = folder.join(NAME);
+        write(&file, r#"{ "Size": "Small" }"#).unwrap();
+        write(&file, r#"{ "Size": "Large" }"#).unwrap();
+        assert!(load(&folder).unwrap().contains("Large"));
+        fs::write(&file, "{ \"Size\": ").unwrap();
+        assert!(load(&folder).unwrap().contains("Small"));
+        assert_eq!(fs::read_to_string(folder.join("settings.json.unreadable")).unwrap(), "{ \"Size\": ");
+        // Saving after that keeps the backup it came from.
+        write(&file, r#"{ "Size": "Default" }"#).unwrap();
+        assert!(load(&folder).unwrap().contains("Default"));
+        assert!(fs::read_to_string(folder.join("settings.json.bak")).unwrap().contains("Small"));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}
