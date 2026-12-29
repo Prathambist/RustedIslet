@@ -1,0 +1,17 @@
+[package]
+name = "islet-shared"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+islet-core = { path = "../core" }
+
+[dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+]

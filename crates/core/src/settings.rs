@@ -77,6 +77,7 @@ impl Rule {
     }
 }
 
+#[derive(Debug)]
 pub struct Settings {
     /// How many times its usual size the island is.
     pub size: f64,
@@ -111,6 +112,9 @@ pub struct Settings {
     pub notice_from: [bool; 4],
     pub batteries: bool,
     pub timer_sound: bool,
+    pub check_updates: bool,
+    /// By themselves, once the island isn't being used.
+    pub install_updates: bool,
     apps: Vec<(String, Rule)>,
 }
 
@@ -174,19 +178,13 @@ impl Settings {
             notice_from: ["NotifyDiscord", "NotifyWhatsApp", "NotifyMessenger", "NotifyOtherApps"].map(|n| on(n, true)),
             batteries: on("ShowDeviceBattery", true),
             timer_sound: on("TimerSound", true),
+            check_updates: on("AutoUpdate", true),
+            install_updates: on("AutoInstallUpdates", true),
             apps: all.get("FullscreenApps").and_then(Value::as_array).map_or(vec![], |apps| {
-                let app = |app: &Value| {
-                    let rule = Rule::ALL.into_iter().find(|r| app["Rule"] == r.name()).unwrap_or(Rule::Default);
-                    Some((app["ProcessName"].as_str()?.to_string(), rule))
-                };
+                let app = |app: &Value| Some((app["ProcessName"].as_str()?.to_string(), rule_of(app)));
                 apps.iter().filter_map(app).collect()
             }),
         })
-    }
-
-    /// Takes over what another reading of the file says about full-screen apps.
-    pub fn take_rules(&mut self, other: Settings) {
-        (self.hide_in_fullscreen, self.apps) = (other.hide_in_fullscreen, other.apps);
     }
 
     pub fn rule_for(&self, process: &str) -> Rule {
@@ -201,12 +199,14 @@ impl Settings {
     }
 }
 
-/// One thing the island's own menu can change.
+/// One thing the island's own menu or the Settings window can change.
 #[derive(Clone, Debug)]
 pub enum Change {
     Idle(Surface),
     HideInFullscreen(bool),
     Rule(String, Rule),
+    /// Any other setting, by its name in the file.
+    Set(&'static str, Value),
 }
 
 /// The file's text with that changed and everything else kept. `None` if it isn't a settings file.
@@ -222,6 +222,7 @@ pub fn change(text: &str, change: Change) -> Option<String> {
             };
             all.insert("IdleMode".into(), name.into());
         }
+        Change::Set(name, value) => _ = all.insert(name.into(), value),
         Change::HideInFullscreen(hide) => _ = all.insert("HideInFullscreen".into(), hide.into()),
         Change::Rule(process, rule) => {
             let apps = all.entry("FullscreenApps").or_insert_with(|| json!([]));
@@ -239,7 +240,11 @@ pub fn change(text: &str, change: Change) -> Option<String> {
     serde_json::to_string_pretty(&all).ok()
 }
 
-fn parse(text: &str) -> Option<Map<String, Value>> {
+pub(crate) fn rule_of(app: &Value) -> Rule {
+    Rule::ALL.into_iter().find(|r| app["Rule"] == r.name()).unwrap_or(Rule::Default)
+}
+
+pub(crate) fn parse(text: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(text.trim_start_matches('\u{FEFF}')).ok()
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "island"
-version = "0.0.1"
+version.workspace = true
 edition = "2024"
 publish = false
 
@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 islet-core = { path = "../core" }
+islet-shared = { path = "../shared" }
 
 # Already part of `windows`; its `implement` macro needs it by name.
 [dependencies.windows-core]
@@ -40,13 +41,11 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
-    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
-    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

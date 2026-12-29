@@ -774,7 +774,7 @@ mod tests {
         let (clock, music, mut level) = (Clock::default(), song("Song"), Level::new());
         let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         let message = "An invented message 🎉 क्षितिज that is much longer than the room there is for it on the island";
-        let shown = Shown::new(Notice { title: utf16("Someone"), message: utf16(message), app: utf16("WhatsApp"), icon: 0xE8BD, colour: 0xFF25_D366, picture: None, opens: None });
+        let shown = Shown::new(Notice { title: utf16("Someone"), message: utf16(message), app: utf16("WhatsApp"), icon: 0xE8BD, colour: 0xFF25_D366, picture: None, opens: None, updates: false });
         level.device("Wireless headphones", Change::Connected, Some((0xE7F6, 100)));
         level.finish();
         level.row.snap(1.0);

@@ -1,0 +1,434 @@
+//! What the Settings window offers: only settings the island already follows, under Islet's names.
+
+use crate::settings::{Change, Rule, parse, rule_of};
+use serde_json::{Map, Value, json};
+
+pub struct Page {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub groups: &'static [Group],
+}
+
+pub struct Group {
+    pub name: &'static str,
+    pub rows: &'static [Row],
+}
+
+pub struct Row {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub kind: Kind,
+}
+
+pub enum Kind {
+    /// The setting, and what it is when the file doesn't say.
+    Switch(&'static str, bool),
+    /// The setting, and its choices. The first is what it is when the file doesn't say.
+    Choice(&'static str, &'static [(&'static str, Is)]),
+    /// A choice for each app the file knows.
+    Apps,
+    AddApp,
+    StartAtSignIn,
+    Update,
+    /// A button that opens something.
+    Open(&'static str, Place),
+}
+
+/// What a choice is in the file.
+pub enum Is {
+    /// The first is what's written. The others are Islet's looks that the island shows as this one.
+    Word(&'static [&'static str]),
+    Whole(i64),
+    /// The nearest one is shown as chosen.
+    Near(f64),
+}
+
+#[derive(Clone, Copy)]
+pub enum Place {
+    Data,
+    Page(&'static str),
+}
+
+const fn switch(name: &'static str, about: &'static str, key: &'static str, usual: bool) -> Row {
+    Row { name, about, kind: Kind::Switch(key, usual) }
+}
+
+const fn choice(name: &'static str, about: &'static str, key: &'static str, of: &'static [(&'static str, Is)]) -> Row {
+    Row { name, about, kind: Kind::Choice(key, of) }
+}
+
+pub const PAGES: &[Page] = &[
+    Page {
+        name: "Island",
+        about: "How the island looks, where it sits, and what it shows when nothing's playing.",
+        groups: &[
+            Group {
+                name: "Look",
+                rows: &[
+                    choice("Size", "", "Size", &[
+                        ("Default", Is::Word(&["Default"])),
+                        ("Small", Is::Word(&["Small"])),
+                        ("Large", Is::Word(&["Large"])),
+                    ]),
+                    choice("While music plays", "The island's shape when it isn't open.", "MusicLook", &[
+                        ("Pill with bars", Is::Word(&["Pill", "Disc"])),
+                        ("Small pill", Is::Word(&["Small", "Tiny", "Line"])),
+                    ]),
+                ],
+            },
+            Group {
+                name: "Position",
+                rows: &[
+                    choice("Place on the screen", "Bottom is just above the taskbar.", "IslandEdge", &[
+                        ("Top", Is::Word(&["Top"])),
+                        ("Bottom", Is::Word(&["Bottom", "Taskbar"])),
+                    ]),
+                    choice("Place along the edge", "", "IslandX", &[
+                        ("Middle", Is::Near(0.5)),
+                        ("Left", Is::Near(0.0)),
+                        ("Right", Is::Near(1.0)),
+                    ]),
+                ],
+            },
+            Group {
+                name: "When nothing is playing",
+                rows: &[
+                    choice("Idle look", "", "IdleMode", &[
+                        ("Tiny clock", Is::Word(&["Notch"])),
+                        ("Clock", Is::Word(&["Clock", "ClockWeather"])),
+                        ("Circle", Is::Word(&["Circle"])),
+                        ("Hide", Is::Word(&["Hide"])),
+                    ]),
+                    choice("Go idle after the music pauses for", "", "IdleDelaySeconds", &[
+                        ("15 seconds", Is::Whole(15)),
+                        ("5 seconds", Is::Whole(5)),
+                        ("1 minute", Is::Whole(60)),
+                        ("Only when closed", Is::Whole(0)),
+                    ]),
+                    switch("24-hour clock", "", "Use24HourClock", false),
+                ],
+            },
+        ],
+    },
+    Page {
+        name: "Music",
+        about: "Which players the island follows, and lyrics.",
+        groups: &[
+            Group {
+                name: "Players the island follows",
+                rows: &[
+                    switch("Spotify app", "", "SourceSpotify", true),
+                    switch("Apple Music app", "", "SourceAppleMusic", true),
+                    switch("YouTube Music", "In any browser.", "SourceYouTubeMusic", true),
+                    switch("Music on YouTube", "Music videos, lyric videos and audio uploads.", "SourceYouTube", true),
+                    switch(
+                        "Other music in your browser",
+                        "Spotify Web, SoundCloud, Apple Music on the web and more.",
+                        "SourceBrowsers",
+                        true,
+                    ),
+                    switch(
+                        "Videos on other websites",
+                        "A video shows once it has played for a few seconds, so previews stay off.",
+                        "ShowWebVideos",
+                        false,
+                    ),
+                    switch("Other apps", "Any other app that tells Windows what it plays.", "SourceOtherApps", false),
+                ],
+            },
+            Group {
+                name: "Lyrics and bars",
+                rows: &[
+                    switch("Synced lyrics", "Under the song when you open the island.", "ShowLyrics", true),
+                    switch(
+                        "Look songs up online",
+                        "Lyrics need this. The song's artist, title, album and length are sent to Better Lyrics and LRCLIB.",
+                        "LookUpOnline",
+                        true,
+                    ),
+                    switch(
+                        "Bars that follow the sound",
+                        "Off, they stand still, which is lighter.",
+                        "RealAudioVisualizer",
+                        true,
+                    ),
+                ],
+            },
+        ],
+    },
+    Page {
+        name: "Notifications",
+        about: "Messages that come out of the island, which apps they come from, and quiet times.",
+        groups: &[
+            Group {
+                name: "On the island",
+                rows: &[
+                    switch("Show notifications on the island", "", "ShowNotifications", true),
+                    switch("Show message text", "Off shows only who it's from.", "NotifyShowMessage", true),
+                    switch(
+                        "Hide Windows' own pop-ups",
+                        "Those the island shows won't be in Windows' notification centre afterwards.",
+                        "HideWindowsPopups",
+                        false,
+                    ),
+                    switch(
+                        "Wait during Do Not Disturb",
+                        "While it's on, notifications stay in Windows' notification centre.",
+                        "FollowDoNotDisturb",
+                        true,
+                    ),
+                ],
+            },
+            Group {
+                name: "Apps",
+                rows: &[
+                    switch("Discord", "", "NotifyDiscord", true),
+                    switch("WhatsApp", "", "NotifyWhatsApp", true),
+                    switch("Messenger", "", "NotifyMessenger", true),
+                    switch("Other apps", "Mail, calendars, your browser, Windows itself and the rest.", "NotifyOtherApps", true),
+                ],
+            },
+        ],
+    },
+    Page {
+        name: "Sound and devices",
+        about: "Changing the volume from the island, and what it shows about your devices.",
+        groups: &[
+            Group {
+                name: "Volume",
+                rows: &[
+                    switch("Scroll over the island to change the volume", "", "ScrollVolumeEnabled", true),
+                    choice(
+                        "Scrolling controls",
+                        "For web players, the player's volume is the whole browser's.",
+                        "ScrollTarget",
+                        &[("Player volume", Is::Word(&["Spotify"])), ("System volume", Is::Word(&["System"]))],
+                    ),
+                ],
+            },
+            Group {
+                name: "Shown on the island",
+                rows: &[
+                    switch("Volume, brightness and device changes", "", "ShowSystemStatus", true),
+                    switch(
+                        "Replace Windows' volume pop-up",
+                        "Only with the switch above on.",
+                        "ReplaceVolumePopup",
+                        true,
+                    ),
+                    switch(
+                        "Wireless device batteries",
+                        "When they connect, and a warning at 20% and 10%.",
+                        "ShowDeviceBattery",
+                        true,
+                    ),
+                    switch("Sound when the timer ends", "", "TimerSound", true),
+                ],
+            },
+        ],
+    },
+    Page {
+        name: "Full screen",
+        about: "When the island steps aside for games, videos and slide shows.",
+        groups: &[
+            Group {
+                name: "",
+                rows: &[switch(
+                    "Hide the island when an app is full screen",
+                    "Applies to every app set to Default below.",
+                    "HideInFullscreen",
+                    true,
+                )],
+            },
+            Group {
+                name: "Apps with their own rule",
+                rows: &[
+                    Row { name: "", about: "None yet. Add one here, or right-click the tray icon while it's full screen.", kind: Kind::Apps },
+                    Row { name: "Add an app", about: "Its program's name, like vlc or chrome.", kind: Kind::AddApp },
+                ],
+            },
+        ],
+    },
+    Page {
+        name: "General",
+        about: "Performance, starting with Windows, and updates.",
+        groups: &[
+            Group {
+                name: "",
+                rows: &[
+                    choice(
+                        "Performance",
+                        "Low has no lyrics or moving bars. High is the smoothest, with the full lyrics view.",
+                        "Performance",
+                        &[
+                            ("Medium", Is::Word(&["Medium"])),
+                            ("Low", Is::Word(&["Low"])),
+                            ("High", Is::Word(&["High"])),
+                        ],
+                    ),
+                    Row { name: "Start when you sign in", about: "", kind: Kind::StartAtSignIn },
+                ],
+            },
+            Group {
+                name: "Updates",
+                rows: &[
+                    Row { name: "", about: "", kind: Kind::Update },
+                    switch("Check for updates automatically", "When the island starts, and every hour.", "AutoUpdate", true),
+                    switch(
+                        "Install updates automatically",
+                        "It waits until you're not using the island, which then restarts. Off, it tells you instead.",
+                        "AutoInstallUpdates",
+                        true,
+                    ),
+                ],
+            },
+            Group {
+                name: "Help",
+                rows: &[
+                    Row { name: "Settings file", about: "", kind: Kind::Open("Open folder", Place::Data) },
+                    Row {
+                        name: "Rusted Islet on GitHub",
+                        about: "Releases, the source, and where to report a problem.",
+                        kind: Kind::Open("Open page", Place::Page("https://github.com/Prathambist/RustedIslet")),
+                    },
+                ],
+            },
+        ],
+    },
+];
+
+/// The settings file as the window shows it.
+pub struct Values(Map<String, Value>);
+
+impl Values {
+    pub fn read(text: &str) -> Self {
+        Self(parse(text).unwrap_or_default())
+    }
+
+    pub fn on(&self, key: &str, usual: bool) -> bool {
+        self.0.get(key).and_then(Value::as_bool).unwrap_or(usual)
+    }
+
+    /// `None` for a value that isn't among the choices.
+    pub fn chosen(&self, key: &str, choices: &[(&str, Is)]) -> Option<usize> {
+        let Some(value) = self.0.get(key) else { return Some(0) };
+        let near = |is: &Is| if let (Is::Near(at), Some(v)) = (is, value.as_f64()) { (at - v).abs() } else { f64::MAX };
+        let nearest = choices.iter().map(|c| near(&c.1)).fold(f64::MAX, f64::min);
+        choices.iter().position(|(_, is)| match is {
+            Is::Word(words) => value.as_str().is_some_and(|v| words.contains(&v)),
+            Is::Whole(number) => value.as_i64() == Some(*number),
+            Is::Near(_) => nearest < f64::MAX && near(is) == nearest,
+        })
+    }
+
+    /// Each app's process, the name to show, and its rule.
+    pub fn apps(&self) -> Vec<(String, String, Rule)> {
+        let apps = self.0.get("FullscreenApps").and_then(Value::as_array).into_iter().flatten();
+        apps.filter_map(|app| {
+            let process = app["ProcessName"].as_str()?.to_string();
+            let shown = app["DisplayName"].as_str().filter(|n| !n.is_empty()).unwrap_or(&process).to_string();
+            Some((process, shown, rule_of(app)))
+        })
+        .collect()
+    }
+}
+
+pub fn set_switch(key: &'static str, on: bool) -> Change {
+    Change::Set(key, on.into())
+}
+
+pub fn set_choice(key: &'static str, is: &Is) -> Change {
+    Change::Set(key, match is {
+        Is::Word(words) => words[0].into(),
+        Is::Whole(number) => (*number).into(),
+        Is::Near(number) => json!(number),
+    })
+}
+
+/// A program's name as typed, the way Windows gives it: `C:\Games\Doom.exe` is `Doom`.
+pub fn process_name(typed: &str) -> Option<String> {
+    let name = typed.trim().trim_matches('"').rsplit(['\\', '/']).next()?;
+    let end = name.len().saturating_sub(4);
+    let name = if name.get(end..).is_some_and(|e| e.eq_ignore_ascii_case(".exe")) { &name[..end] } else { name };
+    (!name.trim().is_empty()).then(|| name.trim().chars().take(100).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Settings, change};
+
+    fn rows() -> impl Iterator<Item = &'static Row> {
+        PAGES.iter().flat_map(|p| p.groups).flat_map(|g| g.rows)
+    }
+
+    /// What the island makes of the file once that's changed.
+    fn means(change_to: Change) -> String {
+        format!("{:?}", Settings::read(&change("{}", change_to).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn the_island_follows_every_row_and_shares_its_usual_value() {
+        let usual = format!("{:?}", Settings::read("{}").unwrap());
+        for row in rows() {
+            match &row.kind {
+                Kind::Switch(key, on) => {
+                    assert_eq!(means(set_switch(key, *on)), usual, "{key}");
+                    assert_ne!(means(set_switch(key, !on)), usual, "{key}");
+                }
+                Kind::Choice(key, choices) => {
+                    let all: Vec<_> = choices.iter().map(|c| means(set_choice(key, &c.1))).collect();
+                    assert_eq!(all[0], usual, "{key}");
+                    for (i, one) in all.iter().enumerate() {
+                        assert!(!all[..i].contains(one), "{key} {i}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn every_choice_reads_back_as_chosen() {
+        for row in rows() {
+            let Kind::Choice(key, choices) = &row.kind else { continue };
+            assert_eq!(Values::read("{}").chosen(key, choices), Some(0));
+            for (i, one) in choices.iter().enumerate() {
+                let text = change("{}", set_choice(key, &one.1)).unwrap();
+                assert_eq!(Values::read(&text).chosen(key, choices), Some(i), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_from_islet_show_as_what_the_island_makes_of_them() {
+        let values = Values::read(r#"{ "MusicLook": "Tiny", "IslandX": 0.98, "IdleDelaySeconds": 30, "Size": 7 }"#);
+        let chosen = |wanted: &str| {
+            let row = rows().find_map(|r| match &r.kind {
+                Kind::Choice(key, choices) if *key == wanted => Some(values.chosen(key, choices).map(|i| choices[i].0)),
+                _ => None,
+            });
+            row.unwrap()
+        };
+        assert_eq!(chosen("MusicLook"), Some("Small pill"));
+        assert_eq!(chosen("IslandX"), Some("Right"));
+        assert_eq!((chosen("IdleDelaySeconds"), chosen("Size")), (None, None));
+    }
+
+    #[test]
+    fn typed_names_become_process_names() {
+        for (typed, name) in [(" vlc ", "vlc"), ("Chrome.EXE", "Chrome"), (r#""C:\Games\Doom 3.exe""#, "Doom 3"), ("é", "é")] {
+            assert_eq!(process_name(typed).as_deref(), Some(name));
+        }
+        for nothing in ["", "  ", ".exe", r"C:\"] {
+            assert_eq!(process_name(nothing), None);
+        }
+    }
+
+    #[test]
+    fn apps_are_listed_with_their_rule() {
+        let text = change("{}", Change::Rule("vlc".into(), Rule::Show)).unwrap();
+        assert_eq!(Values::read(&text).apps(), [("vlc".into(), "vlc".into(), Rule::Show)]);
+        assert!(Values::read(r#"{ "FullscreenApps": [3, {}] }"#).apps().is_empty());
+    }
+}

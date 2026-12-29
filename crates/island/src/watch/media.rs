@@ -63,6 +63,8 @@ impl Cover {
 pub enum Order {
     /// The window's scale changed, so covers need another size.
     Scale(f64),
+    /// Other players may show now.
+    Allow(Allowed),
     Press(Control),
     /// From the players: some came or went, one plays something else, or it paused or moved.
     Players,
@@ -140,6 +142,12 @@ impl Watcher {
                 match order {
                     Order::Press(control) => _ = self.press(control),
                     Order::Scale(scale) => (self.scale, properties_changed) = (scale, true),
+                    Order::Allow(allowed) => {
+                        self.allowed = allowed;
+                        // Those known already are asked again too.
+                        self.players.clear();
+                        players_changed = true;
+                    }
                     Order::Players => players_changed = true,
                     Order::Properties => properties_changed = true,
                     Order::Playback => {}

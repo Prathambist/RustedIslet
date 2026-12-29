@@ -1,6 +1,6 @@
 //! The settings file, in `%AppData%\RustedIslet`. It starts as a copy of Islet's, which is only read.
 
-use islet_core::settings::{Change, Settings, change};
+use crate::settings::{Change, Settings, change};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 const NAME: &str = "settings.json";
 
 pub fn settings() -> Settings {
+    let found = Settings::read(&text());
+    found.or_else(|| Settings::read("{}")).expect("an empty object is always settings")
+}
+
+/// The file as it is, or an empty one.
+pub fn text() -> String {
     let found = folder().and_then(|folder| {
         let text = load(&folder);
         text.or_else(|| {
@@ -18,17 +24,17 @@ pub fn settings() -> Settings {
             Some(islets)
         })
     });
-    let found = found.and_then(|text| Settings::read(&text));
-    found.or_else(|| Settings::read("{}")).expect("an empty object is always settings")
+    found.unwrap_or_else(|| "{}".into())
 }
 
-/// Changes the file as it is now, so nothing edited meanwhile is lost, and returns what it says.
-pub fn save(what: Change) -> Option<Settings> {
+/// Changes the file as it is now, so nothing edited meanwhile is lost, and returns what it says and
+/// whether it could be written.
+// shortcut: two programs saving in the same few milliseconds could lose one change, lock it if they ever save often.
+pub fn save(what: Change) -> Option<(Settings, io::Result<()>)> {
     let folder = folder()?;
     let text = change(&load(&folder).unwrap_or_else(|| "{}".into()), what)?;
-    // If it can't be written, the change still counts until the island closes.
-    let _ = write(&folder.join(NAME), &text);
-    Settings::read(&text)
+    let written = write(&folder.join(NAME), &text);
+    Some((Settings::read(&text)?, written))
 }
 
 const TIMER: &str = "timer.json";
@@ -49,7 +55,7 @@ pub fn timer() -> Option<String> {
 }
 
 /// Another folder can be named for testing.
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     let other = std::env::var_os("RUSTEDISLET_DATA").map(PathBuf::from);
     other.or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("RustedIslet")))
 }

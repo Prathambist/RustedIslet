@@ -10,6 +10,7 @@ use crate::{Heard, WM_NEWS, WM_POPUP, post, ticks_now};
 use islet_core::alerts::{App, Battery, app_of, battery_icon};
 use islet_core::cover::round_corners;
 use islet_core::playback::SECOND;
+use islet_core::release::Version;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -43,6 +44,8 @@ pub struct Notice {
     pub colour: u32,
     /// What a click opens.
     pub opens: Option<&'static str>,
+    /// Whether a click installs the newer version it tells of.
+    pub updates: bool,
 }
 
 impl Notice {
@@ -55,6 +58,20 @@ impl Notice {
             icon: battery_icon(battery.percent),
             colour: if battery.percent <= 10 { 0xFFFF_453A } else { 0xFFFF_9F0A },
             opens: None,
+            updates: false,
+        }
+    }
+
+    pub fn update(version: Version) -> Self {
+        Self {
+            app: line("Rusted Islet"),
+            title: line("Update available"),
+            message: line(&format!("Version {version} is ready. Click to install.")),
+            picture: None,
+            icon: 0xE896,
+            colour: 0xFF0A_84FF,
+            opens: None,
+            updates: true,
         }
     }
 
@@ -85,7 +102,7 @@ impl Notice {
         let title = texts.first().map_or(name, |t| t.as_str());
         // A chat in a browser would show the browser's picture.
         let picture = if app != App::Other && from_browser { None } else { picture() };
-        (app, Self { app: line(name), title: line(title), message: line(message), picture, icon: 0xE8BD, colour, opens })
+        (app, Self { app: line(name), title: line(title), message: line(message), picture, icon: 0xE8BD, colour, opens, updates: false })
     }
 }
 

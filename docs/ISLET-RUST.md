@@ -47,6 +47,8 @@ When a program closes, Windows takes back all of its memory. In Islet, private m
 
 They share `settings.json`. After saving, the Settings program posts a message to the island's window, which reads the file again. The island closes the other two when a game starts.
 
+As built in step 6, the Settings program (`rustedislet-settings.exe`) doesn't use the graphics card either, so it needn't close for games.
+
 ### Sleep unless something happens
 
 One thread waits for Windows messages. No timer runs while the island is still, except one per minute for the clock.
@@ -157,23 +159,31 @@ High and Low multiply the response by 0.85. The wait before opening on hover is 
 rustedislet/
   Cargo.toml          workspace
   docs/               this plan, with what each step did
-  tools/check.ps1     measures the memory of the running island
+  tools/              check.ps1 measures the memory of the running island, pack.ps1 packs a release
+  install.ps1  uninstall.ps1
+  .github/workflows/  tests, builds, signs and publishes a release
   crates/
     core/             plain logic, no Windows calls, most of the tests
       state.rs        which shape to show
       spring.rs  motion.rs  card.rs
       lyrics.rs       parsing and timing
       players.rs      which player to follow
-      alerts.rs  timer.rs  settings.rs
+      alerts.rs  timer.rs  settings.rs  files.rs
+      pages.rs        what the Settings window shows, and what each choice writes
+      release.rs      version numbers
     island/           rustedislet.exe
       assets/         the tray icon
       src/
         main.rs       window and message loop
         draw/         the picture, its letters, and each shape
         watch/        media, sound, volume, notifications, full screen, devices
-        net.rs        the only file that uses the internet
-        files.rs  tray.rs  alarm.rs
-    settings/         islet-settings.exe (step 6)
+        net.rs        looks up lyrics
+        tray.rs  alarm.rs
+    settings/         rustedislet-settings.exe
+      src/
+        window.rs  look.rs   the Settings window
+        update.rs     finds, checks and installs updates
+    shared/           what both programs need: web requests, the icon, messages between them
     player/           islet-player.exe (later)
 ```
 
@@ -215,7 +225,7 @@ Versions are the newest stable ones on 26 December 2026. Rust was at 1.101.0.
 | Pictures | Windows Imaging Component | Some formats can be shrunk while being read |
 | Encryption | DPAPI | Same as Islet today |
 | Checking updates | CNG (`BCryptVerifySignature`) | Same RSA and SHA-256 scheme as today |
-| Settings window | [`windows-ui`](https://github.com/microsoft/windows-rs/blob/master/crates/libs/ui/readme.md) | Text boxes, menus and screen-reader support. Uses Direct2D, so only in the separate program. Microsoft calls it experimental |
+| Settings window | Windows' own controls, through `windows` | Text boxes, lists and screen-reader support without a new library or the graphics card. The first choice was [`windows-ui`](https://github.com/microsoft/windows-rs/blob/master/crates/libs/ui/readme.md), but on 29 December 2026 the published package was only an empty placeholder |
 
 Avoid Tokio, reqwest, the full `image` library, and any interface library inside `islet.exe`. Before adding a library, note its effect on program size and private memory.
 
@@ -274,6 +284,8 @@ Each step ends with something you can run. Don't start the next until its check 
 **Step 4 (29 December 2026):** built. Lyrics show on the open music card: in High mode the lines around the one being sung, lighting up word by word; in Medium only that line; in Low none. They come from Better Lyrics, then LRCLIB, through Windows' own HTTPS (`net.rs`, WinHTTP), and one song's are kept. Clicking a line goes there. `ShowLyrics` and `LookUpOnline` in the settings file turn them off, and with the second off no connection is made (checked with `netstat`). Only the song's artist, title, album and length are sent, under a neutral program name. Answers are capped at 4 MB, 1000 lines and 300 letters a line. A failed connection is tried again after 20 and 40 seconds; a song without lyrics isn't. One new thread, which ends once it has the answer, and no new libraries. Emoji have their colours; Nepali, Japanese, Korean, Chinese, Arabic and Thai titles were checked in the pictures the tests save in `target/pictures`. Windows has no pictures of flags, so those show as two letters. 590 KB. With music, 6.2 MB of private memory and about 30 M cycles/s, the same as step 3; 7.2 MB while the card opens and closes, and then about 143 M cycles/s against step 3's 114, as the lyrics are drawn again every frame. `cargo test -p island -- --ignored` asks both services for a real song. Left for later, without a step yet: YouTube's ordinary music videos shown as songs (they need Deezer and iTunes), moving a song's lyrics earlier or later, and scrolling long titles.
 
 **Step 5 (29 December 2026):** built. Notifications were tested with invented ones sent through Windows: each shows once, about a second after it's sent (when Windows' own pop-up appears), three in a row take turns, Windows' pop-up stays see-through while `HideWindowsPopups` is on and comes back after, and a click closes the notice. With Do Not Disturb on, six messages in a row waited and stayed in Windows' list. Windows can also turn it on by itself while an app is full screen, so notifications wait then too. Not tested: a real chat app's message and picture. The main Notifications switch in Windows (Settings, System, Notifications) must be on, or nothing arrives. Reading them is allowed for an ordinary program, as it was for Islet. Focus sessions and the mic and camera dots were skipped at the owner's request. **Notifications** (`notices.rs`): the window hears Windows' pop-up appear, and a thread then reads the list for 1.5 seconds and ends. Windows shows no pop-up for some, for example while its notification centre is open, so the list is also read once every 2 seconds, except while notifications wait; `NotificationChanged` gives "element not found" without a package. Only ones less than 10 seconds old show, so nothing held back is replayed. Names and messages are capped at 200 letters and never written down. **Do Not Disturb** is asked for when a pop-up appears, through an undocumented call (`NtQueryWnfStateData`); if Windows stops answering, it counts as off. **Timer** (`core/src/timer.rs`, `alarm.rs`): on every look, with its row on both cards, kept in `timer.json`, and still counting after the program was stopped by force. **Devices** (`devices.rs`): connecting, disconnecting and a change of speakers show as a pill; batteries are read every 5 minutes and 6 seconds after connecting, with warnings at 20 and 10%, and a Devices menu. No Bluetooth device was connected, so the pill and the levels were only checked in pictures and with no devices found. 690 KB. Closed: 8.1 to 8.7 MB of private memory (step 4 beside it 5.6), the same processor time as step 4, about 3 M cycles/s with a timer counting and 42 while it rings. No new thread stays: notifications and batteries each use one that ends. No new libraries (`windows-collections` is now named, but was already part of `windows`). `cargo test -p island -- --ignored` also asks for real devices and plays the alarm for a moment. Different from Islet: the last tick doesn't breathe, chat apps show a message icon when Windows has no picture of theirs. Left for later, without a step yet: the yellow and orange dots for waiting notifications and the list behind the orange one, and finding Windows' pop-up to hide it when Windows isn't in English.
+
+**Step 6 (29 December 2026):** built. **Memory:** the island has 6.1 to 6.3 MB of private memory before, while and after Settings is open, and 0.03 MB more after seven visits with changes; Settings' own 3.8 MB go when it closes. Neither loads graphics files. **Settings window** (`rustedislet-settings.exe`, 464 KB; the island is 745 KB): six pages, with only the settings the island uses so far. They're Windows' own controls drawn over, so the keyboard works and screen readers get each one's name, kind and state. A change is saved at once and the island follows it at once; unknown settings are kept. **Updates:** an installed copy starts the Settings program with `--check` a minute after starting and every hour, so the island itself has no web code for it. The program must be signed with Islet's release key, and `version.txt` inside must be the version it's offered as, so an old release can't be passed off as a new one. It's installed when the island isn't in use, or offered as a notice if `AutoInstallUpdates` is off. If the new version doesn't stay open, the old one comes back and that version isn't tried by itself again. **Installer:** `install.ps1` and `uninstall.ps1`, into `%LocalAppData%\RustedIslet`, without administrator rights. The whole chain was tested in a separate folder with a test key and invented releases: install, a changed download refused, updating itself from 0.1.0 to 0.2.0, an old release under a new name refused, going back from one that doesn't start, and uninstalling. Not tested: a real release from GitHub, as there is none yet, so neither the workflow nor its signing has run; starting at sign-in from the installer; other scalings than 125%; and high contrast. No new libraries and no new thread in the island. Different from Islet: no search box and no colour themes for the window, and no settings for things not built yet; those come with their step.
 
 **Step 0 decides the project.** If Rocket League is still blocked, the rewrite only buys memory and processor time, and it's worth asking whether that's enough. Avoiding Direct3D is a good reason to expect it to work, but nobody has tested it.
 

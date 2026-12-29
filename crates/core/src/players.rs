@@ -15,7 +15,7 @@ pub enum Source {
 }
 
 /// Which places may show music.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Allowed {
     pub spotify: bool,
     pub apple_music: bool,

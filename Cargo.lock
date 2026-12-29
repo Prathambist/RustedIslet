@@ -4,9 +4,10 @@ version = 4
 
 [[package]]
 name = "island"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "islet-core",
+ "islet-shared",
  "windows",
  "windows-collections",
  "windows-core",
@@ -14,9 +15,17 @@ dependencies = [
 
 [[package]]
 name = "islet-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "islet-shared"
+version = "0.1.0"
+dependencies = [
+ "islet-core",
+ "windows",
 ]
 
 [[package]]
@@ -89,6 +98,15 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "settings"
+version = "0.1.0"
+dependencies = [
+ "islet-core",
+ "islet-shared",
+ "windows",
 ]
 
 [[package]]

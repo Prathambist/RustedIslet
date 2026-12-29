@@ -7,7 +7,6 @@
 
 mod alarm;
 mod draw;
-mod files;
 mod net;
 mod tray;
 mod watch;
@@ -20,14 +19,17 @@ use islet_core::alerts::{Battery, Change as News, LastNews, Warnings};
 use islet_core::bars::{BARS, follow};
 use islet_core::card::{Control, LYRICS, TIMER_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
 use islet_core::clock::{Clock, Now};
+use islet_core::files;
 use islet_core::lyrics::{Line, Wanted, clean};
 use islet_core::motion::Motion;
 use islet_core::playback::SECOND;
+use islet_core::release::Version;
 use islet_core::settings::{Change, Profile, Rule, Settings};
 use islet_core::stage::{LEAD, Stage, Style};
 use islet_core::state::{Inputs, Music, Surface, TimerShows, choose};
 use islet_core::timer::{Timer, whole_seconds};
 use net::{Answer, Finder};
+use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -68,6 +70,11 @@ const BATTERY_AFTER: Duration = Duration::from_secs(6);
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// Windows' pop-up of a notice the island took may appear or stay this long after it.
 const POPUP_LASTS: Duration = Duration::from_secs(8);
+/// How often to ask for a newer version, how long after the island starts, and how often to see
+/// whether it's a good moment to install one.
+const UPDATES_EVERY: Duration = Duration::from_secs(60 * 60);
+const UPDATES_AFTER: Duration = Duration::from_secs(60);
+const INSTALL_TRIES: Duration = Duration::from_secs(60);
 /// How much one step of the mouse wheel changes the volume.
 const WHEEL_STEP: f32 = 0.02;
 /// Bars in the Low mode, which don't move.
@@ -194,6 +201,14 @@ struct App {
     batteries_at: Option<Instant>,
     warnings: Warnings,
     last_news: LastNews,
+    /// Whether the keyboard and Bluetooth are being watched. Once they are, that stays.
+    watches_keys: bool,
+    watches_devices: bool,
+    /// When to ask for a newer version, and when to install the one there is. Only if this copy can.
+    update_at: Option<Instant>,
+    install_at: Option<Instant>,
+    /// The version the owner was told about.
+    told_of: Option<Version>,
     /// A device that just connected, and its battery if that was known.
     connected: Option<(String, Option<u8>)>,
 }
@@ -241,7 +256,7 @@ fn main() -> Result<()> {
         .then(|| Duration::from_secs(args.next().and_then(|s| s.parse().ok()).unwrap_or(20)));
     // SAFETY: takes a name; the lock is held until the program ends. The demo may run beside it.
     unsafe {
-        let _lock = CreateMutexW(None, false, w!("RustedIslet"));
+        let _lock = CreateMutexW(None, false, ISLAND_WINDOW);
         if demo.is_none() && GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
@@ -256,7 +271,7 @@ fn main() -> Result<()> {
             lpfnWndProc: Some(on_message),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("RustedIslet"),
+            lpszClassName: ISLAND_WINDOW,
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
@@ -285,33 +300,23 @@ fn main() -> Result<()> {
         let _ = sender.send(song);
         post(WM_NEWS, 0, 0);
     });
-    if settings.take_volume_keys && demo.is_none() {
-        volume::watch_keys();
-    }
     // SAFETY: the window is live. Screens that can't say how bright they are just never do.
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        if settings.show_volume {
-            let _ = RegisterPowerSettingNotification(
-                window.into(),
-                &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            );
-        }
+        let _ = RegisterPowerSettingNotification(
+            window.into(),
+            &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
     }
     let profile = settings.performance.profile();
     let (found, answers) = channel();
     let (hears, heard) = channel();
     let watches = demo.is_none();
-    let notices = (watches && settings.show_notices).then(|| Notices::watch(hears.clone()));
-    if notices.is_some() && settings.hide_popups {
+    if watches && settings.hide_popups {
         // One left see-through if the island was stopped by force.
         hide_popup(false);
     }
-    if watches && (settings.show_volume || settings.batteries) {
-        devices::watch(&hears);
-    }
-    let now = Instant::now();
     let mut app = App {
         window,
         canvas,
@@ -350,8 +355,8 @@ fn main() -> Result<()> {
         hot: None,
         heard,
         hears,
-        look_at: notices.is_some().then_some(now),
-        notices,
+        look_at: None,
+        notices: None,
         popup_hidden: false,
         taken: None,
         notice: None,
@@ -363,13 +368,21 @@ fn main() -> Result<()> {
         minutes: 15,
         alarm: None,
         batteries: vec![],
-        batteries_at: (watches && settings.batteries).then_some(now),
+        batteries_at: None,
         warnings: Warnings::default(),
         last_news: LastNews::default(),
+        watches_keys: false,
+        watches_devices: false,
+        update_at: (watches && islet_shared::installed()).then(|| Instant::now() + UPDATES_AFTER),
+        install_at: None,
+        told_of: None,
         connected: None,
         settings,
         profile,
     };
+    if watches {
+        app.watch();
+    }
     // Sets who gets the volume keys until a full-screen app comes.
     app.hide_or_return();
     if let Some(saved) = files::timer().filter(|_| watches) {
@@ -501,6 +514,20 @@ impl App {
                     self.look_for_notices(Duration::ZERO);
                 }
             }
+            if self.update_at.is_some_and(|at| now >= at) {
+                self.update_at = Some(now + UPDATES_EVERY);
+                if self.settings.check_updates {
+                    run_settings(&["--check"]);
+                }
+            }
+            if self.install_at.is_some_and(|at| now >= at) {
+                self.install_at = Some(now + INSTALL_TRIES);
+                if self.unused() {
+                    // It closes this island once the new one is in place.
+                    self.install_at = None;
+                    run_settings(&["--install"]);
+                }
+            }
             if self.batteries_at.is_some_and(|at| now >= at) {
                 self.batteries_at = Some(now + BATTERIES_EVERY);
                 devices::read_batteries(&self.hears);
@@ -579,6 +606,8 @@ impl App {
                 self.notice_until,
                 self.look_at,
                 self.batteries_at,
+                self.update_at,
+                self.install_at,
             ];
             let next_second = self.timer.next(ticks_now()).map_or(u32::MAX, |left| (left / 10_000) as u32 + 1);
             let next_minute = next_minute.min(next_second);
@@ -635,7 +664,7 @@ impl App {
             WM_BRIGHTNESS => {
                 // The first is only how bright it already is.
                 let before = self.brightness.replace(message.wParam.0);
-                if before.is_some_and(|b| b != message.wParam.0) {
+                if before.is_some_and(|b| b != message.wParam.0) && self.settings.show_volume {
                     self.level.brightness(message.wParam.0 as f64 / 100.0);
                     self.show_level(LEVEL_SHOWS);
                 }
@@ -644,11 +673,13 @@ impl App {
             WM_MENU => self.menu_wanted = true,
             WM_POPUP if message.wParam.0 == 0 => self.cover_popup(false),
             WM_POPUP => {
-                if self.notices.is_some() && !self.notices_wait() {
+                if self.settings.show_notices && self.notices.is_some() && !self.notices_wait() {
                     self.cover_popup(self.settings.hide_popups);
                     self.look_for_notices(A_MOMENT);
                 }
             }
+            WM_SETTINGS if !demo => self.apply(files::settings()),
+            WM_UPDATE => self.hear_update(Version::unpack(message.wParam.0)),
             WM_TASKBAR => {
                 if let Some(tray) = &self.tray {
                     tray.add();
@@ -657,6 +688,77 @@ impl App {
             // SAFETY: the message came from PeekMessageW.
             _ => _ = unsafe { DispatchMessageW(message) },
         }
+    }
+
+    /// Starts what the settings ask for and isn't running yet, and stops what they don't.
+    fn watch(&mut self) {
+        let (now, s) = (Instant::now(), &self.settings);
+        if s.take_volume_keys && !std::mem::replace(&mut self.watches_keys, true) {
+            volume::watch_keys();
+        }
+        if (s.show_volume || s.batteries) && !std::mem::replace(&mut self.watches_devices, true) {
+            devices::watch(&self.hears);
+        }
+        if s.show_notices && self.notices.is_none() {
+            self.notices = Some(Notices::watch(self.hears.clone()));
+        }
+        self.look_at = s.show_notices.then_some(now);
+        self.batteries_at = s.batteries.then(|| self.batteries_at.unwrap_or(now));
+    }
+
+    /// The settings changed while the island runs.
+    fn apply(&mut self, settings: Settings) {
+        let before = std::mem::replace(&mut self.settings, settings);
+        self.profile = self.settings.performance.profile();
+        self.motion.quick = self.profile.quick;
+        let style = lyrics_style(&self.settings);
+        if style != self.stage.style {
+            self.stage = Stage::new(style);
+            (self.lyrics, self.search) = (None, Search { id: self.search.id + 1, ..Default::default() });
+            self.follow_song();
+        }
+        if self.settings.size != before.size || style != lyrics_style(&before) {
+            self.refit();
+        }
+        if self.settings.allowed != before.allowed {
+            let _ = self.orders.send(Order::Allow(self.settings.allowed));
+        }
+        if self.settings.rest_after != before.rest_after && self.rests_at.is_some() {
+            self.rests_at = self.settings.rest_after.map(|after| Instant::now() + after);
+        }
+        if !(self.settings.real_bars && self.profile.live_bars) {
+            self.ears = None;
+        }
+        if !self.settings.hide_popups {
+            self.cover_popup(false);
+        }
+        if !self.settings.show_notices {
+            self.waiting.clear();
+        }
+        if !self.settings.install_updates {
+            self.install_at = None;
+        }
+        self.watch();
+        self.dirty = true;
+        self.hide_or_return();
+    }
+
+    /// There's a newer version: installs it at a quiet moment, or says so once.
+    fn hear_update(&mut self, version: Version) {
+        if self.update_at.is_none() || !self.settings.check_updates {
+            return;
+        }
+        if self.settings.install_updates {
+            self.install_at = self.install_at.or(Some(Instant::now()));
+        } else if self.told_of.replace(version) != Some(version) {
+            self.add_notice(Notice::update(version));
+        }
+    }
+
+    /// Nobody would miss the island for the few seconds a new version takes to start.
+    fn unused(&self) -> bool {
+        let ringing = matches!(self.timer, Timer::Ringing { .. });
+        !self.inside && !self.hovering && !self.hidden_for_app && !ringing && self.notice_until.is_none()
     }
 
     fn refit(&mut self) {
@@ -1144,7 +1246,10 @@ impl App {
         match pressed.filter(|_| pressed == over) {
             Some(Control::Timer(button)) => return self.press_timer(button),
             Some(Control::Notice) => {
-                let opens = self.notice.as_ref().and_then(|n| n.notice.opens);
+                let (opens, updates) = self.notice.as_ref().map_or((None, false), |n| (n.notice.opens, n.notice.updates));
+                if updates {
+                    run_settings(&["--install"]);
+                }
                 self.end_notice();
                 return open(opens);
             }
@@ -1274,6 +1379,7 @@ impl App {
             /// Only there to be read.
             Nothing,
             ReadBatteries,
+            Settings,
             Quit,
         }
         // Each item's number is its place here, counting from 1.
@@ -1325,9 +1431,10 @@ impl App {
                 add(devices, "Check again", false, Choice::ReadBatteries)?;
                 AppendMenuW(menu, MF_POPUP, devices.0 as usize, w!("Devices"))?;
             }
-            let starts = tray::starts_at_sign_in();
+            let starts = starts_at_sign_in();
             add(menu, "Start when you sign in", starts, Choice::StartAtSignIn(!starts))?;
             line()?;
+            add(menu, "Settings", false, Choice::Settings)?;
             add(menu, "Quit", false, Choice::Quit)?;
             // This fails while the lock screen is up, which is no reason to quit.
             let _ = GetCursorPos(&mut pointer);
@@ -1341,15 +1448,14 @@ impl App {
         match usize::try_from(chosen - 1).ok().filter(|&i| i < choices.len()).map(|i| choices.swap_remove(i)) {
             // SAFETY: this thread made the window.
             Some(Choice::Quit) => return unsafe { DestroyWindow(self.window) },
-            Some(Choice::StartAtSignIn(on)) => tray::start_at_sign_in(on),
+            Some(Choice::StartAtSignIn(on)) => start_at_sign_in(on),
             Some(Choice::Change(change)) => {
-                // Only what this menu changes is taken from the file. The rest is read at the start.
-                if let Some(saved) = files::save(change) {
-                    self.settings.idle = saved.idle;
-                    self.settings.take_rules(saved);
-                    self.hide_or_return();
+                // If it couldn't be written, it still counts until the island closes.
+                if let Some((saved, _)) = files::save(change) {
+                    self.apply(saved);
                 }
             }
+            Some(Choice::Settings) => run_settings(&[]),
             Some(Choice::ReadBatteries) => devices::read_batteries(&self.hears),
             Some(Choice::Nothing) | None => {}
         }
@@ -1369,6 +1475,14 @@ fn open(what: Option<&'static str>) {
     if let Some(what) = what {
         // SAFETY: the strings outlive the call.
         unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
+    }
+}
+
+/// Starts the Settings program: its window, or with `--check` or `--install` its updater alone.
+fn run_settings(args: &[&str]) {
+    if let Some(program) = islet_shared::beside(SETTINGS) {
+        // If it isn't there, nothing opens.
+        let _ = std::process::Command::new(program).args(args).spawn();
     }
 }
 
