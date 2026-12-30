@@ -18,6 +18,11 @@ pub struct Colours {
     pub text: COLORREF,
     pub dim: COLORREF,
     pub button: COLORREF,
+    /// The same under the pointer, and a row there.
+    pub hot: COLORREF,
+    pub hot_row: COLORREF,
+    /// Between rows, and around cards.
+    pub line: COLORREF,
     pub off: COLORREF,
     pub accent: COLORREF,
     pub on_accent: COLORREF,
@@ -43,6 +48,9 @@ impl Colours {
                 text: of(COLOR_WINDOWTEXT),
                 dim: of(COLOR_WINDOWTEXT),
                 button: of(COLOR_BTNFACE),
+                hot: of(COLOR_BTNFACE),
+                hot_row: of(COLOR_WINDOW),
+                line: of(COLOR_WINDOWTEXT),
                 off: of(COLOR_GRAYTEXT),
                 accent: of(COLOR_HIGHLIGHT),
                 on_accent: of(COLOR_HIGHLIGHTTEXT),
@@ -57,6 +65,9 @@ impl Colours {
             text: grey(0xF2),
             dim: COLORREF(0xAC_A6A6),
             button: COLORREF(0x40_3C3C),
+            hot: COLORREF(0x4F_4A4A),
+            hot_row: COLORREF(0x34_3131),
+            line: COLORREF(0x3A_3737),
             off: COLORREF(0x6A_6666),
             accent: COLORREF(0xD9_6900),
             on_accent: grey(0xFF),
@@ -72,10 +83,13 @@ pub struct Look {
     pub heading: HFONT,
     pub text: HFONT,
     pub small: HFONT,
+    pub icons: HFONT,
+    pub arrow: HFONT,
     pub back: HBRUSH,
     pub side: HBRUSH,
     pub card: HBRUSH,
     pub button: HBRUSH,
+    pub line: HBRUSH,
 }
 
 impl Look {
@@ -83,23 +97,26 @@ impl Look {
         // SAFETY: `window` is live, and the names are constants.
         unsafe {
             let scale = f64::from(GetDpiForWindow(window)) / 96.0;
-            let font = |size: f64, weight: FONT_WEIGHT| {
+            let font = |size: f64, weight: FONT_WEIGHT, name| {
                 let height = -(size * scale).round() as i32;
                 let (set, out, clip) = (DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS);
-                let name = w!("Segoe UI");
                 CreateFontW(height, 0, 0, 0, weight.0 as i32, 0, 0, 0, set, out, clip, CLEARTYPE_QUALITY, 0, name)
             };
             let colours = Colours::read();
+            let letters = w!("Segoe UI");
             Self {
                 scale,
-                title: font(22.0, FW_SEMIBOLD),
-                heading: font(13.0, FW_SEMIBOLD),
-                text: font(14.0, FW_NORMAL),
-                small: font(12.0, FW_NORMAL),
+                title: font(24.0, FW_SEMIBOLD, letters),
+                heading: font(13.0, FW_SEMIBOLD, letters),
+                text: font(14.0, FW_NORMAL, letters),
+                small: font(12.0, FW_NORMAL, letters),
+                icons: font(16.0, FW_NORMAL, w!("Segoe MDL2 Assets")),
+                arrow: font(10.0, FW_NORMAL, w!("Segoe MDL2 Assets")),
                 back: CreateSolidBrush(colours.back),
                 side: CreateSolidBrush(colours.side),
                 card: CreateSolidBrush(colours.card),
                 button: CreateSolidBrush(colours.button),
+                line: CreateSolidBrush(colours.line),
                 colours,
             }
         }
@@ -129,10 +146,10 @@ impl Drop for Look {
     fn drop(&mut self) {
         // SAFETY: all made in `new`, and nothing uses them once the window has its next look.
         unsafe {
-            for font in [self.title, self.heading, self.text, self.small] {
+            for font in [self.title, self.heading, self.text, self.small, self.icons, self.arrow] {
                 let _ = DeleteObject(font.into());
             }
-            for brush in [self.back, self.side, self.card, self.button] {
+            for brush in [self.back, self.side, self.card, self.button, self.line] {
                 let _ = DeleteObject(brush.into());
             }
         }
@@ -140,6 +157,10 @@ impl Drop for Look {
 }
 
 pub fn write(dc: HDC, font: HFONT, colour: COLORREF, text: &str, mut area: RECT, how: DRAW_TEXT_FORMAT) {
+    // Windows reads the first letter even if there's none.
+    if text.is_empty() {
+        return;
+    }
     let mut letters: Vec<u16> = HSTRING::from(text).to_vec();
     // SAFETY: `dc` is live for this call, and gets its font back.
     unsafe {

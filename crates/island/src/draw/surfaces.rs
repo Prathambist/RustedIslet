@@ -1,6 +1,7 @@
 //! What each shape looks like.
 
 use crate::draw::canvas::{Canvas, Picture, Rect, fade};
+use crate::draw::shelf::{ShelfView, shelf_button, shelf_card};
 use crate::watch::media::{COVERS, Song};
 use crate::watch::notices::{BADGE, Notice};
 use crate::draw::text::{Align, Font, ICONS, LIGHT, Light, REGULAR, SEMIBOLD};
@@ -8,10 +9,11 @@ use islet_core::alerts::Change;
 use islet_core::bars::BARS;
 use islet_core::card::*;
 use islet_core::clock::Clock;
-use islet_core::cover::NO_COVER;
+use islet_core::cover::{NO_COVER, blend, tone};
 use islet_core::lyrics::{Line, sung};
 use islet_core::motion::{Motion, corner_radius};
 use islet_core::playback::{SECOND, TimeText};
+use islet_core::settings::Theme;
 use islet_core::spring::Spring;
 use islet_core::stage::{LEAD, Stage, Style};
 use islet_core::state::Surface;
@@ -19,12 +21,39 @@ use islet_core::timer::{Alert, STRIPS, Timer, brightness, dots, short, strip, wh
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 
 const BLACK: u32 = 0xFF00_0000;
-const WHITE: u32 = 0xFFFF_FFFF;
+pub const WHITE: u32 = 0xFFFF_FFFF;
 /// Brighter than Islet's greys, as the owner found those dim.
-const SOFT: u32 = 0xE0FF_FFFF;
+pub const SOFT: u32 = 0xE0FF_FFFF;
 const ACCENT: u32 = 0xFFBE_A5FF;
 /// The timer's last tick.
 const RED: u32 = 0xFFFF_2D2D;
+
+/// What the island is made of.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub theme: Theme,
+    /// How much it looks like a part of the taskbar, from 0 to 1, whether that's a light one, and
+    /// whether the pointer is on it.
+    pub docked: f64,
+    pub on_light: bool,
+    pub lit: bool,
+}
+
+/// The weather outside, ready to draw.
+pub struct Outside {
+    pub icon: u16,
+    /// "21°"
+    pub temperature: Vec<u16>,
+    /// "Rain · Pokhara"
+    pub words: Vec<u16>,
+}
+
+/// A picture of it, that many cells across, each so many units wide.
+pub struct View {
+    pub cells: Vec<u32>,
+    pub across: usize,
+    pub size: f64,
+}
 
 /// The song on the island.
 pub struct NowPlaying {
@@ -171,16 +200,29 @@ pub struct Scene<'a> {
     pub at: (f64, f64),
     /// It grows upwards, so what's in it keeps its place from the bottom.
     pub from_bottom: bool,
+    pub look: Look,
+    /// How much longer and thinner it is, from 0.
+    pub stretch: f64,
+    pub weather: Option<&'a Outside>,
+    /// How much was listened to, for the clock's card.
+    pub today: &'a [u16],
+    /// The small clock shows the weather in place of the date.
+    pub in_clock: bool,
+    /// `None` if there's no shelf.
+    pub shelf: Option<ShelfView<'a>>,
 }
 
-pub fn draw(canvas: &mut Canvas, scene: Scene) {
-    let Scene { motion, clock, music, level, notice, timer, hot, lyrics, now, at: (left, top), from_bottom } = scene;
+pub fn draw(canvas: &mut Canvas, scene: Scene, mut view: Option<&mut View>) {
+    let Scene { look, stretch, weather, in_clock, today, .. } = scene;
+    let Scene { motion, clock, music, level, notice, timer, hot, lyrics, now, at: (left, top), from_bottom, .. } = scene;
     let counts = timer.timer != Timer::Idle;
-    let (w, h) = (motion.width.value.max(1.0), motion.height.value.max(1.0));
-    let radius = corner_radius(w, h);
+    let (w, h) = stretched(motion, stretch);
+    let radius = radius(w, h, look);
+    canvas.on_light = look.on_light && look.docked > 0.5;
     canvas.clear((left, top));
-    canvas.fill(Rect { x: 0.0, y: 0.0, w, h }, radius, BLACK, 1.0);
-    canvas.clip(Rect { x: 1.0, y: 1.0, w: w - 2.0, h: h - 2.0 }, radius - 1.0);
+    ground(canvas, look, music, (w, h));
+    let inside = Rect { x: 1.0, y: 1.0, w: w - 2.0, h: h - 2.0 };
+    canvas.clip(inside, radius - 1.0);
 
     for surface in Surface::ALL {
         let opacity = motion.opacity(surface);
@@ -194,7 +236,7 @@ pub fn draw(canvas: &mut Canvas, scene: Scene) {
             Surface::Clock | Surface::Music | Surface::SmallMusic | Surface::Level | Surface::SmallLevel => (0.88, 0.5),
             Surface::Timer | Surface::Notice => (0.88, 0.5),
             Surface::Circle | Surface::LevelRing => (0.7, 0.5),
-            Surface::ClockCard | Surface::MusicCard => (0.9, 0.0),
+            Surface::ClockCard | Surface::MusicCard | Surface::Shelf => (0.9, 0.0),
         };
         let zoom = smallest + (1.0 - smallest) * opacity;
         let (own_w, own_h) = motion.size_of(surface);
@@ -214,6 +256,13 @@ pub fn draw(canvas: &mut Canvas, scene: Scene) {
                 canvas.place(x, y + motion.room.value * zoom * canvas.scale, zoom);
                 card_controls(canvas, music, level, hot, now, opacity);
             }
+            (Surface::Shelf, _) => {
+                if let Some(shelf) = scene.shelf {
+                    shelf_card(canvas, shelf, hot, opacity);
+                }
+                canvas.place(left, top, 1.0);
+                canvas.clip(inside, radius - 1.0);
+            }
             (Surface::Notice, _) => {
                 if let Some(shown) = notice {
                     notice_content(canvas, shown, opacity);
@@ -226,7 +275,15 @@ pub fn draw(canvas: &mut Canvas, scene: Scene) {
             }
             (Surface::Level | Surface::SmallLevel, _) => level_pill(canvas, surface, level, opacity),
             (Surface::LevelRing, _) => level_ring(canvas, level, opacity),
-            _ => clock_content(canvas, surface, clock, counts, opacity),
+            _ => {
+                let view = view.as_deref_mut().filter(|_| surface == Surface::Clock && !counts);
+                let weather = weather.filter(|_| in_clock || surface != Surface::Clock);
+                clock_content(canvas, surface, clock, counts, weather, (view, radius), opacity);
+                if surface == Surface::ClockCard {
+                    let below = Rect { x: 25.0, y: 109.0, w: 350.0, h: 18.0 };
+                    canvas.text(today, (REGULAR, 12.0), below, Align::Left, SOFT, opacity * 0.8);
+                }
+            }
         }
         // Beside what's there already.
         let beside = match surface {
@@ -238,10 +295,13 @@ pub fn draw(canvas: &mut Canvas, scene: Scene) {
         if let Some((face, area)) = beside.filter(|_| counts) {
             timer_face(canvas, face, area, 12, timer.timer, now, opacity);
         }
-        if surface.is_card() {
+        if surface.is_card() && surface != Surface::Shelf {
             let more = if surface == Surface::MusicCard { motion.room.value } else { 0.0 };
             canvas.place(x, y + more * zoom * canvas.scale, zoom);
             timer_button(canvas, surface, motion.timer_room.target > 0.0, hot, opacity);
+            if let Some(shelf) = scene.shelf {
+                shelf_button(canvas, surface, shelf.shows.files, hot, opacity);
+            }
             let shows = opacity * (motion.timer_room.value / TIMER_ROOM).clamp(0.0, 1.0);
             if shows > 0.003 {
                 canvas.place(x, y + (surface.size().1 + more) * zoom * canvas.scale, zoom);
@@ -253,6 +313,60 @@ pub fn draw(canvas: &mut Canvas, scene: Scene) {
         canvas.place(left, top, 1.0);
         let seconds = (now - since) as f64 / SECOND as f64;
         lights(canvas, timer.alert, seconds, (w, h), 1.0 - motion.opacity(Surface::Hidden));
+    }
+}
+
+/// How big it is, pulled longer and thinner by that much.
+pub fn stretched(motion: &Motion, stretch: f64) -> (f64, f64) {
+    let (w, h) = (motion.width.value * (1.0 + stretch), motion.height.value * (1.0 - 0.6 * stretch));
+    (w.max(1.0), h.max(1.0))
+}
+
+/// The taskbar's own buttons have these corners.
+const DOCKED_RADIUS: f64 = 7.0;
+
+fn radius(w: f64, h: f64, look: Look) -> f64 {
+    let radius = corner_radius(w, h);
+    radius + (DOCKED_RADIUS.min(radius) - radius) * look.docked.clamp(0.0, 1.0)
+}
+
+/// The island itself, without what's on it.
+fn ground(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>, (w, h): (f64, f64)) {
+    let (all, radius) = (Rect { x: 0.0, y: 0.0, w, h }, radius(w, h, look));
+    let docked = look.docked.clamp(0.0, 1.0);
+    if docked > 0.0 {
+        let tint = match (look.on_light, look.lit) {
+            (false, false) => 0x1AFF_FFFF,
+            (false, true) => 0x2CFF_FFFF,
+            (true, false) => 0x1200_0000,
+            (true, true) => 0x2200_0000,
+        };
+        canvas.shade(all, radius, true, &[(0.0, tint), (1.0, tint)], None, docked);
+    }
+    let open = 1.0 - docked;
+    if open <= 0.0 {
+        return;
+    }
+    let colour = music.map_or(NO_COVER, NowPlaying::colour);
+    let flat = |argb| [(0.0, argb), (1.0, argb)];
+    match look.theme {
+        Theme::Midnight => canvas.fill(all, radius, BLACK, open),
+        Theme::Graphite => canvas.fill(all, radius, 0xFF1C_1C1E, open),
+        Theme::Translucent => canvas.shade(all, radius, true, &flat(0xD014_1416), None, open),
+        // shortcut: from one colour of the cover, where Islet has two, find a second if it looks flat.
+        Theme::AlbumTint => {
+            let colours = [(0.0, 0.26), (0.45, 0.14), (0.68, 0.09), (1.0, 0.19)].map(|(at, light)| (at, tone(colour, light)));
+            canvas.shade(all, radius, true, &colours, None, open);
+        }
+        // Lighter at the top, as if lit from above, and dark enough for white letters.
+        Theme::Glass => {
+            let see_through = |alpha: u32, argb| alpha << 24 | argb & 0xFF_FFFF;
+            let top = see_through(150, blend(0xFF4A_4A56, colour, 0.18));
+            let bottom = see_through(178, blend(0xFF16_161E, colour, 0.12));
+            canvas.shade(all, radius, false, &[(0.0, top), (1.0, bottom)], None, open);
+            let rim = [(0.0, 0x70FF_FFFF), (0.5, 0x18FF_FFFF), (1.0, 0x0CFF_FFFF)];
+            canvas.shade(all, radius, false, &rim, Some(1.0), open);
+        }
     }
 }
 
@@ -434,13 +548,15 @@ fn lights(canvas: &mut Canvas, alert: Alert, seconds: f64, (w, h): (f64, f64), o
 }
 
 /// Draws only the bars again, on a shape at rest, and says where: that saves most of the work.
-pub fn redraw_bars(canvas: &mut Canvas, surface: Surface, music: &NowPlaying, (left, top): (f64, f64)) -> Rect {
+pub fn redraw_bars(canvas: &mut Canvas, motion: &Motion, look: Look, music: &NowPlaying, (left, top): (f64, f64)) -> Rect {
+    let surface = motion.shape;
     let place = bars_on(surface);
     let ((right, middle), (width, gap), grows) = place;
     canvas.place(left, top, 1.0);
     let (w, h) = (BARS as f64 * (width + gap) + 2.0, width + grows + 2.0);
     let area = Rect { x: right - w + 1.0, y: middle - h / 2.0, w, h };
-    canvas.wipe(area, BLACK);
+    canvas.wipe(area);
+    ground(canvas, look, Some(music), stretched(motion, 0.0));
     bars(canvas, music, place, 1.0);
     area
 }
@@ -616,15 +732,30 @@ fn cover(canvas: &mut Canvas, music: &NowPlaying, which: usize, area: Rect, radi
 /// Seven bars, growing both ways from the middle. A still bar is a dot.
 fn bars(canvas: &mut Canvas, music: &NowPlaying, place: Bars, opacity: f64) {
     let ((right, middle), (width, gap), grows) = place;
+    let colour = if canvas.on_light { blend(music.colour(), BLACK, 0.45) } else { music.colour() };
     for (i, level) in music.bars.iter().enumerate() {
         let x = right - gap / 2.0 - width - (BARS - 1 - i) as f64 * (width + gap);
         let h = width + level * grows;
-        canvas.fill(Rect { x, y: middle - h / 2.0, w: width, h }, width / 2.0, music.colour(), opacity);
+        canvas.fill(Rect { x, y: middle - h / 2.0, w: width, h }, width / 2.0, colour, opacity);
     }
 }
 
+/// Text over the moving picture: cream, with a shadow.
+fn over_view(canvas: &mut Canvas, text: &[u16], area: Rect, align: Align, opacity: f64) {
+    canvas.text(text, (SEMIBOLD, 14.0), Rect { y: area.y + 1.0, ..area }, align, 0x9000_0000, opacity);
+    canvas.text(text, (SEMIBOLD, 14.0), area, align, 0xFFFF_F6E2, opacity);
+}
+
 /// With a timer counting, that takes the date's place in the pill.
-fn clock_content(canvas: &mut Canvas, surface: Surface, clock: &Clock, counts: bool, opacity: f64) {
+fn clock_content(
+    canvas: &mut Canvas,
+    surface: Surface,
+    clock: &Clock,
+    counts: bool,
+    weather: Option<&Outside>,
+    (view, corners): (Option<&mut View>, f64),
+    opacity: f64,
+) {
     let (w, h) = surface.size();
     match surface {
         Surface::TinyClock => {
@@ -633,16 +764,36 @@ fn clock_content(canvas: &mut Canvas, surface: Surface, clock: &Clock, counts: b
         }
         Surface::Clock => {
             let inside = Rect { x: 13.0, y: 0.0, w: w - 26.0, h };
+            if let (Some(view), Some(weather)) = (view, weather) {
+                let all = Rect { x: 0.0, y: 0.0, w, h };
+                canvas.cells(all, corners, &mut view.cells, view.across, view.size, opacity);
+                over_view(canvas, &clock.time, inside, Align::Left, opacity);
+                return over_view(canvas, &weather.temperature, inside, Align::Right, opacity);
+            }
             canvas.text(&clock.time, (SEMIBOLD, 14.0), inside, Align::Left, WHITE, opacity);
-            if !counts {
-                canvas.text(&clock.short, (SEMIBOLD, 13.0), inside, Align::Right, SOFT, opacity);
+            match weather {
+                _ if counts => {}
+                Some(weather) => {
+                    canvas.text(&weather.temperature, (SEMIBOLD, 13.0), inside, Align::Right, WHITE, opacity);
+                    // Clear of "-12°".
+                    let icon = Rect { w: inside.w - 36.0, ..inside };
+                    canvas.text(&[weather.icon], (ICONS, 14.0), icon, Align::Right, SOFT, opacity);
+                }
+                None => canvas.text(&clock.short, (SEMIBOLD, 13.0), inside, Align::Right, SOFT, opacity),
             }
         }
         Surface::Circle => {
-            // The ring is a full circle with a black one on top. It doesn't turn, so it costs nothing.
-            for (size, colour) in [(20.0, ACCENT), (16.0, BLACK), (6.0, ACCENT)] {
-                let place = (w - size) / 2.0;
-                canvas.fill(Rect { x: place, y: place, w: size, h: size }, size / 2.0, colour, opacity);
+            // It doesn't turn, so it costs nothing. It's wider around the temperature.
+            let size = if weather.is_some() { 30.0 } else { 20.0 };
+            let place = (w - size) / 2.0;
+            let accent = if canvas.on_light { blend(ACCENT, BLACK, 0.45) } else { ACCENT };
+            canvas.ring((place, place), size, 2.0, 1.0, accent, opacity);
+            match weather {
+                Some(weather) => {
+                    let all = Rect { x: 1.0, y: 0.0, w, h };
+                    canvas.text(&weather.temperature, (SEMIBOLD, 11.0), all, Align::Centre, WHITE, opacity);
+                }
+                None => canvas.fill(Rect { x: 16.0, y: 16.0, w: 6.0, h: 6.0 }, 3.0, accent, opacity),
             }
         }
         Surface::ClockCard => {
@@ -650,6 +801,16 @@ fn clock_content(canvas: &mut Canvas, surface: Surface, clock: &Clock, counts: b
             canvas.text(&clock.time, (LIGHT, 40.0), time, Align::Left, WHITE, opacity);
             let date = Rect { x: 25.0, y: 88.0, w: w - 50.0, h: 20.0 };
             canvas.text(&clock.long, (REGULAR, 13.0), date, Align::Left, SOFT, opacity);
+            if let Some(weather) = weather {
+                // Beside the timer's button.
+                let time = Rect { y: 36.0, w: 318.0, ..time };
+                canvas.text(&weather.temperature, (LIGHT, 30.0), time, Align::Right, WHITE, opacity);
+                // Clear of "-12°".
+                canvas.text(&[weather.icon], (ICONS, 22.0), Rect { w: time.w - 74.0, ..time }, Align::Right, SOFT, opacity);
+                // Clear of the longest date, too.
+                let words = Rect { x: 205.0, w: w - 227.0, ..date };
+                canvas.text(&weather.words, (REGULAR, 13.0), words, Align::Right, SOFT, opacity);
+            }
         }
         _ => {} // no song yet
     }
@@ -658,10 +819,13 @@ fn clock_content(canvas: &mut Canvas, surface: Surface, clock: &Clock, counts: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::shelf::{Card, Tile, two_lines};
     use crate::watch::media::Cover;
+    use crate::watch::notices::Opens;
     use islet_core::alerts::{Battery, Kind};
     use islet_core::clock::Now;
     use islet_core::playback::Timeline;
+    use islet_core::shelf::{Part, Shows};
 
     fn song(title: &str) -> NowPlaying {
         // Red to blue, with rounded corners, as a real cover arrives.
@@ -674,6 +838,10 @@ mod tests {
         let mut music = NowPlaying::new(Song {
             process: String::new(),
             album: String::new(),
+            source: islet_core::players::Source::Spotify,
+            player: "Spotify".into(),
+            site: None,
+            is_song: false,
             from_browser: false,
             title: title.encode_utf16().collect(),
             artist: "米津玄師, Beyoncé".encode_utf16().collect(),
@@ -703,13 +871,14 @@ mod tests {
         clock.update(Now { month: 10, day: 29, weekday: 3, hour: 22, minute: 42, hours24: false });
 
         let level = half();
-        for surface in Surface::ALL.into_iter().filter(|&s| s != Surface::Hidden) {
+        // The shelf has a test of its own.
+        for surface in Surface::ALL.into_iter().filter(|s| !matches!(s, Surface::Hidden | Surface::Shelf)) {
             let (w, h) = surface.size();
             let mut canvas = Canvas::new(w, h, 2.0).unwrap();
             let music = song("A song with a very long name that will not fit on one line");
             let motion = Motion::new(surface, 1.0);
             let notice = Shown::new(Notice::low_battery(&Battery { name: "Buds".into(), percent: 9, kind: Kind::Headphones }));
-            draw(&mut canvas, Scene { notice: Some(&notice), ..scene(&motion, &clock, &music, &level) });
+            draw(&mut canvas, Scene { notice: Some(&notice), ..scene(&motion, &clock, &music, &level) }, None);
             canvas.save(&folder.join(format!("{surface:?}.png"))).unwrap();
 
             let (w, h) = (canvas.width, canvas.height);
@@ -749,7 +918,7 @@ mod tests {
                 let (w, h) = motion.size_of(surface);
                 let mut canvas = Canvas::new(w, h, 2.0).unwrap();
                 let view = TimerView { timer, minutes: 15, alert: Alert::Bloom };
-                draw(&mut canvas, Scene { timer: view, ..scene(&motion, &clock, &music, &level) });
+                draw(&mut canvas, Scene { timer: view, ..scene(&motion, &clock, &music, &level) }, None);
                 canvas.save(&folder.join(format!("Timer{name}{surface:?}.png"))).unwrap();
                 let all = (0..canvas.height).flat_map(|y| (0..canvas.width).map(move |x| (x, y)));
                 let red = all.filter(|&(x, y)| canvas.pixel(x, y) == RED).count();
@@ -765,6 +934,48 @@ mod tests {
         }
     }
 
+    /// Saves the shelf, to look at.
+    #[test]
+    fn the_shelf_shows_files_and_texts() {
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let picture = || Picture::new(92, (0..92 * 92).map(|i| 0xFF20_4060 + i).collect());
+        let files: Vec<_> = ["Report with a long name.docx", "क्षितिज.png", "c.zip", "d", "e", "f", "g", "h"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Tile { name: utf16(name), picture: if i % 2 == 1 { picture() } else { None } })
+            .collect();
+        let clips: Vec<_> = ["A text that goes on for longer than two lines on such a small card would allow it to", "short", "c"]
+            .map(|text| Card { text: two_lines(&mut Canvas::new(9.0, 9.0, 1.0).unwrap(), text), age: utf16("5m ago") })
+            .into();
+        let (clock, music, level) = (Clock::default(), song("Song"), Level::new());
+        let shows = Shows { files: 8, clips: 3, keeps: true, ..Default::default() };
+        let texts = Shows { on_clips: true, ..shows };
+        let view = ShelfView { shows, files: &files, clips: &clips, dragged: false, copied: Some(1) };
+        for (name, surface, shelf, hot) in [
+            ("Files", Surface::Shelf, view, Part::File(1)),
+            ("Scrolled", Surface::Shelf, ShelfView { shows: Shows { scroll: 100.0, ..shows }, ..view }, Part::DragAll),
+            ("Dragged", Surface::Shelf, ShelfView { dragged: true, ..view }, Part::Clear),
+            ("Texts", Surface::Shelf, ShelfView { shows: texts, ..view }, Part::Clip(0)),
+            ("Off", Surface::Shelf, ShelfView { shows: Shows { keeps: false, clips: 0, ..texts }, clips: &[], ..view }, Part::TurnOn),
+            ("Empty", Surface::Shelf, ShelfView { shows: Shows { files: 0, clips: 0, ..shows }, files: &[], clips: &[], ..view }, Part::Clips),
+            ("OnMusic", Surface::MusicCard, view, Part::Open),
+            ("OnClock", Surface::ClockCard, view, Part::Open),
+        ] {
+            let (w, h) = surface.size();
+            let mut canvas = Canvas::new(w, h, 2.0).unwrap();
+            let motion = Motion::new(surface, 1.0);
+            let hot = Some(Control::Shelf(hot));
+            draw(&mut canvas, Scene { shelf: Some(shelf), hot, ..scene(&motion, &clock, &music, &level) }, None);
+            canvas.save(&folder.join(format!("Shelf{name}.png"))).unwrap();
+            let lit = |x: i32, y: i32| canvas.pixel(x, y) & 0xFF_FFFF != 0;
+            assert!((20..canvas.height - 20).any(|y| (20..canvas.width - 20).any(|x| lit(x, y))), "{name} is empty");
+            assert!((40..canvas.height - 40).all(|y| !lit(canvas.width - 5, y)), "{name} reaches the edge");
+        }
+    }
+
     /// Saves a message and a device, to look at.
     #[test]
     fn a_long_message_and_a_device_fit() {
@@ -774,7 +985,7 @@ mod tests {
         let (clock, music, mut level) = (Clock::default(), song("Song"), Level::new());
         let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         let message = "An invented message 🎉 क्षितिज that is much longer than the room there is for it on the island";
-        let shown = Shown::new(Notice { title: utf16("Someone"), message: utf16(message), app: utf16("WhatsApp"), icon: 0xE8BD, colour: 0xFF25_D366, picture: None, opens: None, updates: false });
+        let shown = Shown::new(Notice { title: utf16("Someone"), message: utf16(message), app: utf16("WhatsApp"), icon: 0xE8BD, colour: 0xFF25_D366, picture: None, opens: Opens::Nothing, file: None });
         level.device("Wireless headphones", Change::Connected, Some((0xE7F6, 100)));
         level.finish();
         level.row.snap(1.0);
@@ -782,7 +993,7 @@ mod tests {
             let (w, h) = surface.size();
             let mut canvas = Canvas::new(w, h, 2.0).unwrap();
             let motion = Motion::new(surface, 1.0);
-            draw(&mut canvas, Scene { notice: Some(&shown), ..scene(&motion, &clock, &music, &level) });
+            draw(&mut canvas, Scene { notice: Some(&shown), ..scene(&motion, &clock, &music, &level) }, None);
             canvas.save(&folder.join(format!("Alert{surface:?}.png"))).unwrap();
             // Nothing touches the right end.
             assert!((10..canvas.height - 10).all(|y| canvas.pixel(canvas.width - 5, y) & 0xFF_FFFF == 0 || surface == Surface::LevelRing));
@@ -815,7 +1026,7 @@ mod tests {
             stage.shown.snap(1.0);
             let mut motion = Motion::new(Surface::MusicCard, 1.0);
             motion.make_room(style.room(), 0.0, false);
-            draw(&mut canvas, Scene { lyrics: Some((&lines, &stage)), ..scene(&motion, &clock, &music, &level) });
+            draw(&mut canvas, Scene { lyrics: Some((&lines, &stage)), ..scene(&motion, &clock, &music, &level) }, None);
             canvas.save(&folder.join(format!("Lyrics{style:?}.png"))).unwrap();
 
             // The line is where the room for it is, and the progress line below.
@@ -846,7 +1057,7 @@ mod tests {
         for (name, title, colourful) in titles {
             let mut canvas = Canvas::new(400.0, 172.0, 2.0).unwrap();
             let motion = Motion::new(Surface::MusicCard, 1.0);
-            draw(&mut canvas, scene(&motion, &Clock::default(), &song(title), &Level::new()));
+            draw(&mut canvas, scene(&motion, &Clock::default(), &song(title), &Level::new()), None);
             canvas.save(&folder.join(format!("Title{name}.png"))).unwrap();
             // The title is right of the cover and above the artist.
             let title = (40..92).flat_map(|y| (164..640).map(move |x| (x, y))).map(|(x, y)| canvas.pixel(x, y));
@@ -873,6 +1084,56 @@ mod tests {
             now: 0,
             at: (0.0, 0.0),
             from_bottom: false,
+            look: OPEN,
+            stretch: 0.0,
+            weather: None,
+            in_clock: false,
+            today: &[],
+            shelf: None,
+        }
+    }
+
+    const OPEN: Look = Look { theme: Theme::Midnight, docked: 0.0, on_light: false, lit: false };
+
+    /// Saves every theme, the taskbar's looks and the weather, to look at.
+    #[test]
+    fn themes_the_taskbar_and_the_weather_show_solid_letters() {
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut clock = Clock::default();
+        clock.update(Now { month: 9, day: 30, weekday: 3, hour: 22, minute: 42, hours24: true });
+        let (music, level) = (song("A song"), Level::new());
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let outside = Outside { icon: 0xE753, temperature: utf16("-12°"), words: utf16("Thunderstorm · Llanfairpwllgwyngyll") };
+        let weather = islet_core::weather::Weather {
+            temperature: -12.0, code: 2, wind: 15.0, cloud: 40.0, is_day: true, sunrise: 21_600, sunset: 64_800,
+        };
+        let mut looks: Vec<_> = [Theme::Graphite, Theme::AlbumTint, Theme::Translucent, Theme::Glass]
+            .map(|theme| (format!("{theme:?}"), Look { theme, ..OPEN }))
+            .into();
+        looks.push(("Taskbar".into(), Look { docked: 1.0, ..OPEN }));
+        looks.push(("LightTaskbar".into(), Look { docked: 1.0, on_light: true, ..OPEN }));
+        for (name, look) in looks {
+            for surface in [Surface::Clock, Surface::Circle, Surface::Music, Surface::ClockCard, Surface::MusicCard] {
+                let (w, h) = surface.size();
+                let (across, motion) = (w as usize * 2, Motion::new(surface, 1.0));
+                let mut view = View { cells: vec![0; across * h as usize * 2], across, size: 0.5 };
+                islet_core::scene::paint_scene(&mut view.cells, across, &weather, 60_000.0, (90.0, 90.0));
+                for scenic in [false, true] {
+                    if scenic && surface != Surface::Clock {
+                        continue;
+                    }
+                    let mut canvas = Canvas::new(w, h, 2.0).unwrap();
+                    let scene = Scene { look, weather: Some(&outside), in_clock: true, ..scene(&motion, &clock, &music, &level) };
+                    draw(&mut canvas, scene, scenic.then_some(&mut view));
+                    canvas.save(&folder.join(format!("{name}{surface:?}{}.png", if scenic { "Scene" } else { "" }))).unwrap();
+                    assert_eq!((canvas.pixel(0, 0), canvas.pixel(w as i32, 2) >> 24 > 0), (0, true), "{name} {surface:?}");
+                    let all = (0..canvas.height).flat_map(|y| (0..canvas.width).map(move |x| (x, y)));
+                    let solid = all.filter(|&(x, y)| canvas.pixel(x, y) >> 24 > 0xE0).count();
+                    assert!(solid > 60, "{name} {surface:?}: {solid}");
+                }
+            }
         }
     }
 
@@ -885,7 +1146,7 @@ mod tests {
             let (w, h) = surface.size();
             let mut canvas = Canvas::new(w, h, 1.0).unwrap();
             let motion = Motion::new(surface, 1.0);
-            draw(&mut canvas, scene(&motion, &clock, &music, &level));
+            draw(&mut canvas, scene(&motion, &clock, &music, &level), None);
             let middle = (from + to) / 2;
             assert_eq!(canvas.pixel(middle - 4, y), BLUE, "{surface:?}");
             assert_eq!(canvas.pixel(middle + 4, y), 0xFF33_3333, "{surface:?}");
@@ -893,13 +1154,13 @@ mod tests {
         // A quarter to three on the ring is empty at half, a quarter past is full.
         let mut canvas = Canvas::new(38.0, 38.0, 1.0).unwrap();
         let motion = Motion::new(Surface::LevelRing, 1.0);
-        draw(&mut canvas, scene(&motion, &clock, &music, &level));
+        draw(&mut canvas, scene(&motion, &clock, &music, &level), None);
         assert_eq!((canvas.pixel(32, 19), canvas.pixel(5, 19)), (BLUE, 0xFF33_3333));
 
         level.row.snap(1.0);
         let mut canvas = Canvas::new(400.0, 172.0, 1.0).unwrap();
         let motion = Motion::new(Surface::MusicCard, 1.0);
-        draw(&mut canvas, scene(&motion, &clock, &music, &level));
+        draw(&mut canvas, scene(&motion, &clock, &music, &level), None);
         assert_eq!(canvas.pixel(((LINE.0 + LINE.1) / 2.0) as i32 - 4, LINE_Y as i32), BLUE);
     }
 
@@ -911,7 +1172,7 @@ mod tests {
         let mut place = |height: f64, from_bottom: bool| {
             motion.height.value = height;
             let mut canvas = Canvas::new(400.0, 200.0, 1.0).unwrap();
-            draw(&mut canvas, Scene { from_bottom, ..scene(&motion, &clock, &music, &level) });
+            draw(&mut canvas, Scene { from_bottom, ..scene(&motion, &clock, &music, &level) }, None);
             // The top of the cover, down its middle.
             (2..190).find(|&y| canvas.pixel(50, y) & 0xFF_FFFF != 0).unwrap()
         };
@@ -926,7 +1187,7 @@ mod tests {
         let mut music = song(&"W".repeat(200));
         music.bars = [0.0; BARS];
         let motion = Motion::new(Surface::MusicCard, 1.0);
-        draw(&mut canvas, scene(&motion, &Clock::default(), &music, &Level::new()));
+        draw(&mut canvas, scene(&motion, &Clock::default(), &music, &Level::new()), None);
         // Between the text and the bars nothing is drawn.
         assert!((25..75).all(|y| canvas.pixel(336, y) == BLACK));
         // 65 of 200 seconds: white before that place, grey after.
@@ -938,16 +1199,19 @@ mod tests {
     #[test]
     fn redrawing_only_the_bars_gives_the_same_picture_as_drawing_everything() {
         crate::draw::canvas::start().unwrap();
-        for surface in [Surface::Music, Surface::SmallMusic, Surface::MusicCard] {
+        let docked = Look { docked: 1.0, ..OPEN };
+        let glass = Look { theme: Theme::Glass, ..OPEN };
+        let looks = [(Surface::Music, OPEN), (Surface::SmallMusic, OPEN), (Surface::MusicCard, OPEN), (Surface::Music, docked), (Surface::MusicCard, glass)];
+        for (surface, look) in looks {
             let (w, h) = surface.size();
             let (motion, clock, level) = (Motion::new(surface, 1.0), Clock::default(), Level::new());
             let at = (0.4, 0.7);
             let mut music = song("Song");
             let mut canvas = [(); 2].map(|()| Canvas::new(w + 1.0, h + 1.0, 1.1).unwrap());
-            draw(&mut canvas[0], Scene { at, ..scene(&motion, &clock, &music, &level) });
+            draw(&mut canvas[0], Scene { at, look, ..scene(&motion, &clock, &music, &level) }, None);
             music.bars = [0.1, 0.0, 1.0, 0.8, 0.2, 0.9, 1.0];
-            let area = redraw_bars(&mut canvas[0], surface, &music, at);
-            draw(&mut canvas[1], Scene { at, ..scene(&motion, &clock, &music, &level) });
+            let area = redraw_bars(&mut canvas[0], &motion, look, &music, at);
+            draw(&mut canvas[1], Scene { at, look, ..scene(&motion, &clock, &music, &level) }, None);
             let all = (0..canvas[0].height).flat_map(|y| (0..canvas[0].width).map(move |x| (x, y)));
             for (x, y) in all {
                 assert_eq!(canvas[0].pixel(x, y), canvas[1].pixel(x, y), "{surface:?} {x},{y}");

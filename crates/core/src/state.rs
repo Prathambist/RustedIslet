@@ -17,10 +17,12 @@ pub enum Surface {
     Notice,
     ClockCard,
     MusicCard,
+    /// Files parked on the island, or what was copied.
+    Shelf,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 13] = [
+    pub const ALL: [Surface; 14] = [
         Self::Hidden,
         Self::TinyClock,
         Self::Clock,
@@ -34,6 +36,7 @@ impl Surface {
         Self::Notice,
         Self::ClockCard,
         Self::MusicCard,
+        Self::Shelf,
     ];
 
     /// Width and height in units of 1/96 inch, before the island's own size setting.
@@ -50,11 +53,12 @@ impl Surface {
             Surface::Notice => (370.0, 76.0),
             Surface::ClockCard => (400.0, 150.0),
             Surface::MusicCard => (400.0, 172.0),
+            Surface::Shelf => (380.0, 136.0),
         }
     }
 
     pub fn is_card(self) -> bool {
-        matches!(self, Surface::ClockCard | Surface::MusicCard)
+        matches!(self, Surface::ClockCard | Surface::MusicCard | Surface::Shelf)
     }
 
     pub fn has_bars(self) -> bool {
@@ -83,6 +87,8 @@ pub enum TimerShows {
 pub struct Inputs {
     /// A full-screen app is in front and the island hides for it.
     pub hidden_for_app: bool,
+    /// The shelf was opened, and the pointer hasn't left it.
+    pub shelf: bool,
     pub hovering: bool,
     /// The volume or brightness just changed.
     pub level_showing: bool,
@@ -99,6 +105,9 @@ pub fn choose(i: Inputs) -> Surface {
     if i.hidden_for_app {
         // You set the timer yourself, so unlike a message its end does show.
         return if i.timer == TimerShows::Ringing { Surface::Timer } else { Surface::Hidden };
+    }
+    if i.shelf {
+        return Surface::Shelf;
     }
     if i.hovering {
         return if i.music == Music::None { Surface::ClockCard } else { Surface::MusicCard };
@@ -125,6 +134,7 @@ mod tests {
 
     const REST: Inputs = Inputs {
         hidden_for_app: false,
+        shelf: false,
         hovering: false,
         level_showing: false,
         notice_showing: false,
@@ -197,5 +207,7 @@ mod tests {
     fn nothing_shows_over_a_full_screen_app() {
         let all = Inputs { hidden_for_app: true, hovering: true, level_showing: true, music: Music::Active, ..REST };
         assert_eq!(choose(all), Surface::Hidden);
+        assert_eq!(choose(Inputs { shelf: true, ..all }), Surface::Hidden);
+        assert_eq!(choose(Inputs { shelf: true, hidden_for_app: false, ..all }), Surface::Shelf);
     }
 }

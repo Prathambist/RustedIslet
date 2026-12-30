@@ -54,6 +54,38 @@ pub fn timer() -> Option<String> {
     fs::read_to_string(folder()?.join(TIMER)).ok()
 }
 
+const NUDGES: &str = "lyric-timing.json";
+/// How many songs' nudges are kept. Past this, the oldest go.
+const MOST_NUDGES: usize = 500;
+
+fn nudges(folder: &Path) -> Vec<(String, f64)> {
+    let text = fs::read_to_string(folder.join(NUDGES)).ok();
+    text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// How many seconds later the owner moved this song's lyrics.
+pub fn nudge(song: &str) -> f64 {
+    let found = folder().and_then(|f| nudges(&f).into_iter().find(|n| n.0 == song));
+    found.map_or(0.0, |n| n.1.clamp(-30.0, 30.0))
+}
+
+pub fn save_nudge(song: &str, seconds: f64) {
+    if let Some(folder) = folder() {
+        keep_nudge(&folder, song, seconds);
+    }
+}
+
+fn keep_nudge(folder: &Path, song: &str, seconds: f64) {
+    let mut all = nudges(folder);
+    all.retain(|n| n.0 != song);
+    if seconds != 0.0 {
+        all.push((song.into(), seconds));
+    }
+    all.drain(..all.len().saturating_sub(MOST_NUDGES));
+    // If it can't be written, the lyrics stay moved until the next song.
+    let _ = serde_json::to_string(&all).map(|text| write(&folder.join(NUDGES), &text));
+}
+
 /// Another folder can be named for testing.
 pub fn folder() -> Option<PathBuf> {
     let other = std::env::var_os("RUSTEDISLET_DATA").map(PathBuf::from);
@@ -71,7 +103,7 @@ fn load(folder: &Path) -> Option<String> {
 }
 
 /// Written beside the old one first, so a crash can't leave half a file.
-fn write(file: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write(file: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(file.parent().unwrap_or(file))?;
     let (new, old) = (file.with_extension("json.tmp"), file.with_extension("json.bak"));
     let mut out = File::create(&new)?;
@@ -87,6 +119,25 @@ fn write(file: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_lyrics_are_remembered_until_moved_back() {
+        let folder = std::env::temp_dir().join(format!("rustedislet-nudge-{}", std::process::id()));
+        keep_nudge(&folder, "first", 1.0);
+        keep_nudge(&folder, "a|b", 0.5);
+        keep_nudge(&folder, "a|b", -1.5);
+        assert_eq!(nudges(&folder), [("first".into(), 1.0), ("a|b".into(), -1.5)]);
+        keep_nudge(&folder, "a|b", 0.0);
+        assert_eq!(nudges(&folder), [("first".into(), 1.0)]);
+        for n in 0..MOST_NUDGES {
+            keep_nudge(&folder, &n.to_string(), 1.0);
+        }
+        let all = nudges(&folder);
+        assert!(all.len() == MOST_NUDGES && all.iter().all(|n| n.0 != "first"));
+        fs::write(folder.join(NUDGES), "{").unwrap();
+        assert!(nudges(&folder).is_empty());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_broken_file_is_kept_and_its_backup_used() {

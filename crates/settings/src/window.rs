@@ -1,28 +1,31 @@
 //! The Settings window. Its controls are Windows' own, so the keyboard and screen readers work with
 //! them; switches and buttons only look different. Changes are saved as they're made.
 
+use crate::{clips, listening};
 use crate::look::{self, Look};
 use crate::update;
 use islet_core::files;
-use islet_core::pages::{Is, Kind, PAGES, Place, Row, Values, process_name, set_choice, set_switch};
+use islet_core::pages::{Is, Kind, LISTENING, PAGES, Place, Row, Values, process_name, set_choice, set_switch};
 use islet_core::release::Version;
-use islet_core::settings::{Change, Rule};
+use islet_core::settings::{Change, Rule, Town};
+use islet_core::weather::{TOWNS_HOST, read_town, town_path};
 use islet_shared::icon::icon;
+use islet_shared::web::Web;
 use islet_shared::{SETTINGS, beside, installed, start_at_sign_in, starts_at_sign_in, tell_settings_changed};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::ApplicationInstallationAndServicing::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
@@ -31,18 +34,25 @@ const PAGE: PCWSTR = w!("RustedIsletSettingsPage");
 /// The updater has something new to say, or finished.
 const WM_SAID: u32 = WM_APP;
 const WM_UPDATED: u32 = WM_APP + 1;
+/// Another start of the program wants that page.
+const WM_PAGE: u32 = WM_APP + 4;
 
 /// Two flags the library lacks: the source is named by its number, and an "&" is only an "&".
 const ACTCTX_FLAG_RESOURCE_NAME_VALID: u32 = 8;
 const SS_NOPREFIX: u32 = 0x80;
 
 /// Sizes before scaling.
-const SIZE: (i32, i32) = (780, 640);
+const SIZE: (i32, i32) = (860, 680);
 const SIDE: i32 = 190;
 const EDGE: i32 = 24;
 /// Inside a row, between its text and its card.
 const PAD: i32 = 14;
-const COMBO: i32 = 170;
+const COMBO: i32 = 180;
+/// How high dropdowns, buttons and boxes are, and how high a row is at least.
+const CONTROL: i32 = 32;
+const ROW: i32 = 52;
+/// The room for the magnifying glass in a search box.
+const GLASS: i32 = 32;
 
 /// What a control on the page does. Its number is its place in `Ui::items`, from `FIRST`.
 #[derive(Clone)]
@@ -53,10 +63,19 @@ enum Item {
     /// The box to type in, and the button beside it.
     Typed,
     AddApp,
+    /// The same for the weather's town.
+    TypedTown,
+    FindTown,
+    ForgetTown,
     StartAtSignIn,
     Check,
     Install(Version),
     Open(Place),
+    ClearListening,
+    /// The box to search what was copied, and the list below it.
+    SearchClips,
+    Clips,
+    ClearClips,
 }
 
 const FIRST: usize = 100;
@@ -66,6 +85,7 @@ const ON_BACK_DIM: usize = 11;
 const ON_CARD: usize = 12;
 const ON_CARD_DIM: usize = 13;
 const LIST: usize = 1000;
+const STATS: usize = 1001;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Update {
@@ -84,6 +104,30 @@ fn update_says() -> Update {
     *UPDATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+enum Search {
+    Quiet,
+    Looking,
+    Found(Town),
+    Failed(&'static str),
+}
+
+/// Written by the thread that looks for a town, read by the window's.
+static SEARCH: Mutex<Search> = Mutex::new(Search::Quiet);
+
+fn search() -> std::sync::MutexGuard<'static, Search> {
+    SEARCH.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What's drawn on the page itself, under its controls.
+#[derive(Default)]
+struct Shapes {
+    cards: Vec<RECT>,
+    /// Between rows.
+    lines: Vec<RECT>,
+    /// Around boxes to type in.
+    boxes: Vec<RECT>,
+}
+
 /// Nothing here stays borrowed during a call to Windows, as it may call right back.
 struct Ui {
     window: HWND,
@@ -91,7 +135,11 @@ struct Ui {
     page: HWND,
     look: RefCell<Rc<Look>>,
     items: RefCell<Vec<Item>>,
-    cards: RefCell<Vec<RECT>>,
+    shapes: RefCell<Shapes>,
+    /// The dropdown under the pointer.
+    hot: Cell<HWND>,
+    /// The town as last typed.
+    town: RefCell<String>,
     /// The settings as last shown.
     text: RefCell<String>,
     current: Cell<usize>,
@@ -109,19 +157,23 @@ fn with<T: Default>(act: impl FnOnce(&Ui) -> T) -> T {
     UI.with(|ui| ui.get().map(act)).unwrap_or_default()
 }
 
-pub fn run() -> Result<()> {
+pub fn run(page: Option<&str>) -> Result<()> {
+    let number = page.and_then(|name| PAGES.iter().position(|p| p.name == name));
     // SAFETY: plain calls on this thread; names are constants, and the classes outlive their registration.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
         if let Ok(open) = FindWindowW(CLASS, None) {
             let _ = ShowWindow(open, SW_RESTORE);
             let _ = SetForegroundWindow(open);
+            if let Some(number) = number {
+                let _ = PostMessageW(Some(open), WM_PAGE, WPARAM(number), LPARAM(0));
+            }
             return Ok(());
         }
         use_new_controls();
         look::start();
         let instance = GetModuleHandleW(None)?.into();
-        for (name, act) in [(CLASS, on_window as WindowProcedure), (PAGE, on_page)] {
+        for (name, act) in [(CLASS, on_window as WindowProcedure), (PAGE, on_page), (listening::CLASS, listening::on_listening)] {
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(act),
                 hInstance: instance,
@@ -150,7 +202,9 @@ pub fn run() -> Result<()> {
             page,
             look: RefCell::new(Rc::new(Look::new(window))),
             items: RefCell::default(),
-            cards: RefCell::default(),
+            shapes: RefCell::default(),
+            hot: Cell::default(),
+            town: RefCell::default(),
             text: RefCell::default(),
             current: Cell::new(0),
             scroll: Cell::new(0),
@@ -159,11 +213,15 @@ pub fn run() -> Result<()> {
         };
         UI.with(|cell| _ = cell.set(ui));
         with(|ui| ui.relook(None));
+        with(|ui| ui.go_to(number.unwrap_or(0)));
         let _ = ShowWindow(window, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(window);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.message == WM_MOUSEWHEEL && clips::wheel(&message) {
+                continue;
+            }
             // The wheel scrolls the page, and doesn't change a choice that happens to have the keyboard.
             if message.message == WM_MOUSEWHEEL && !with(|ui| ui.choosing()) {
                 with(|ui| ui.scroll_by(-i32::from((message.wParam.0 >> 16) as i16) * ui.px(100) / 120));
@@ -243,7 +301,7 @@ impl Ui {
             let (side, top) = (new.px(SIDE), new.px(16));
             let _ = MoveWindow(self.list, new.px(8), top, side - new.px(16), inside.bottom - top, false);
             let _ = MoveWindow(self.page, side, 0, inside.right - side, inside.bottom, false);
-            SendMessageW(self.list, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(new.px(36) as isize)));
+            SendMessageW(self.list, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(new.px(40) as isize)));
             let theme = if new.colours.contrast { w!("Explorer") } else { w!("DarkMode_Explorer") };
             let _ = SetWindowTheme(self.page, theme, None);
         }
@@ -256,13 +314,22 @@ impl Ui {
     fn open_page(&self, number: usize) {
         if number < PAGES.len() && self.current.replace(number) != number {
             self.scroll.set(0);
+            if PAGES[number].name == LISTENING { listening::open() } else { listening::leave() }
+            clips::leave();
             self.show_page();
         }
+    }
+
+    fn go_to(&self, number: usize) {
+        // SAFETY: the list is live and this thread's.
+        unsafe { SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(number)), None) };
+        self.open_page(number);
     }
 
     /// Builds the page from the settings as they are now, keeping its place and the keyboard's.
     fn show_page(&self) {
         let look = self.look();
+        let query = self.typed(|i| matches!(i, Item::SearchClips)).unwrap_or_default();
         // SAFETY: the page is live and this thread's, and so are the controls on it.
         let focused = unsafe {
             let focus = GetFocus();
@@ -280,12 +347,12 @@ impl Ui {
             id
         };
         let text = files::text();
-        let mut builder = Builder::new(self.page, look.clone(), &text);
+        let mut builder = Builder::new(self.page, look.clone(), &text, self.town.borrow().clone(), query);
         builder.page(&PAGES[self.current.get()]);
-        let (items, cards, tall) = (builder.items, builder.cards, builder.y + look.px(EDGE));
+        let (items, shapes, tall) = (builder.items, builder.shapes, builder.y + look.px(EDGE));
         self.text.replace(text);
         self.items.replace(items);
-        self.cards.replace(cards);
+        self.shapes.replace(shapes);
         self.tall.set(tall);
         let to = self.scroll.replace(0);
         self.scroll_to(to);
@@ -308,6 +375,8 @@ impl Ui {
     fn refresh(&self) {
         if *self.text.borrow() != files::text() {
             self.show_page();
+        } else {
+            clips::refresh();
         }
     }
 
@@ -357,11 +426,18 @@ impl Ui {
 
     /// Brings a control that got the keyboard into view.
     fn reveal(&self, control: HWND) {
-        let (mut inside, mut area) = (RECT::default(), RECT::default());
+        let height = place_of(control);
+        self.reveal_part(control, 0, height.bottom - height.top);
+    }
+
+    /// The same for what's from `top` to `bottom` in it.
+    pub fn reveal_part(&self, control: HWND, top: i32, bottom: i32) {
+        let mut inside = RECT::default();
+        let place = place_of(control);
+        let mut area = RECT { top: place.top + top, bottom: place.top + bottom, ..place };
         // SAFETY: as above; a RECT is two points.
         unsafe {
             let _ = GetClientRect(self.page, &mut inside);
-            let _ = GetWindowRect(control, &mut area);
             MapWindowPoints(None, Some(self.page), std::slice::from_raw_parts_mut((&raw mut area).cast(), 2));
         }
         let room = self.px(EDGE);
@@ -402,8 +478,20 @@ impl Ui {
         };
         let is_choice = matches!(item, Item::Choice(..) | Item::App(_));
         match (item, code) {
-            (Item::Typed, EN_SETFOCUS) => self.reveal(control),
-            (Item::Typed, _) => {}
+            (Item::Typed | Item::TypedTown | Item::SearchClips, EN_SETFOCUS | EN_KILLFOCUS) => {
+                if code == EN_SETFOCUS {
+                    self.reveal(control);
+                }
+                // SAFETY: the page is live and this thread's.
+                let _ = unsafe { InvalidateRect(Some(self.page), None, true) };
+            }
+            (Item::SearchClips, EN_CHANGE) => {
+                if let Some(typed) = self.typed(|i| matches!(i, Item::SearchClips)) {
+                    clips::search(typed);
+                }
+            }
+            (Item::Clips, LBN_SETFOCUS) => self.reveal(control),
+            (Item::Typed | Item::TypedTown | Item::SearchClips | Item::Clips, _) => {}
             (_, CBN_SETFOCUS) if is_choice => self.reveal(control),
             (Item::Choice(key, choices), CBN_SELCHANGE) => {
                 if let Some(choice) = choices.get(ask(CB_GETCURSEL) as usize) {
@@ -424,8 +512,22 @@ impl Ui {
                 unsafe { SendMessageW(control, BM_SETCHECK, Some(WPARAM(starts_at_sign_in().into())), None) };
             }
             (Item::AddApp, BN_CLICKED) => self.add_app(),
+            (Item::FindTown, BN_CLICKED) => self.find_town(),
+            (Item::ForgetTown, BN_CLICKED) => {
+                self.save(Change::Town(None));
+                self.show_page();
+            }
             (Item::Check, BN_CLICKED) => self.look_for_update(),
             (Item::Install(version), BN_CLICKED) => self.install(version),
+            (Item::ClearListening, BN_CLICKED) => listening::clear(self.window),
+            (Item::ClearClips, BN_CLICKED) => clips::clear(self.window),
+            (Item::Open(Place::Shelf), BN_CLICKED) => {
+                if let Some(folder) = files::folder().map(|f| f.join("Shelf")) {
+                    // If it can't be made, Windows says it isn't there.
+                    let _ = std::fs::create_dir_all(&folder);
+                    open(&HSTRING::from(folder.as_path()));
+                }
+            }
             (Item::Open(Place::Page(page)), BN_CLICKED) => open(&HSTRING::from(page)),
             (Item::Open(Place::Data), BN_CLICKED) => {
                 if let Some(folder) = files::folder() {
@@ -440,12 +542,53 @@ impl Ui {
         self.items.borrow().iter().position(wanted).map(|i| i + FIRST)
     }
 
-    fn add_app(&self) {
-        let Some(id) = self.number_of(|i| matches!(i, Item::Typed)) else { return };
+    fn typed(&self, wanted: fn(&Item) -> bool) -> Option<String> {
+        let id = self.number_of(wanted)?;
         let mut typed = [0u16; 300];
         // SAFETY: the page is live, and the buffer is as long as it is.
         let length = unsafe { GetDlgItemTextW(self.page, id as i32, &mut typed) } as usize;
-        let Some(name) = process_name(&String::from_utf16_lossy(&typed[..length])) else { return };
+        Some(String::from_utf16_lossy(&typed[..length]))
+    }
+
+    /// Asks where a town is, on a thread that then ends.
+    fn find_town(&self) {
+        let Some(typed) = self.typed(|i| matches!(i, Item::TypedTown)).filter(|t| !t.trim().is_empty()) else { return };
+        if matches!(*search(), Search::Looking) {
+            return;
+        }
+        *search() = Search::Looking;
+        let path = town_path(&typed);
+        self.town.replace(typed);
+        let window = self.window.0 as isize;
+        let look = move || {
+            let answer = Web::open(w!("rustedislet")).and_then(|web| web.text(TOWNS_HOST, &path));
+            *search() = match answer {
+                Ok((200, answer)) => read_town(&answer).map_or(Search::Failed("No town has that name."), Search::Found),
+                _ => Search::Failed("Couldn't reach Open-Meteo. Try again later."),
+            };
+            // SAFETY: only posts a message; if the window is gone, so is the program.
+            let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_SAID, WPARAM(0), LPARAM(0)) };
+        };
+        if thread::Builder::new().spawn(look).is_err() {
+            *search() = Search::Failed("Windows couldn't start it. Try again later.");
+        }
+        self.show_page();
+    }
+
+    /// One of the threads has news.
+    fn said(&self) {
+        let mut now = search();
+        let found = if matches!(*now, Search::Found(_)) { std::mem::replace(&mut *now, Search::Quiet) } else { Search::Quiet };
+        drop(now);
+        if let Search::Found(town) = found {
+            self.town.take();
+            self.save(Change::Town(Some(town)));
+        }
+        self.show_page();
+    }
+
+    fn add_app(&self) {
+        let Some(name) = self.typed(|i| matches!(i, Item::Typed)).and_then(|t| process_name(&t)) else { return };
         let known = Values::read(&files::text()).apps().iter().any(|a| a.0.to_lowercase() == name.to_lowercase());
         if !known {
             self.save(Change::Rule(name, Rule::Default));
@@ -497,14 +640,94 @@ impl Ui {
             let _ = GetClientRect(self.page, &mut inside);
             FillRect(dc, &inside, look.back);
         }
-        for card in self.cards.borrow().iter() {
-            let up = self.scroll.get();
-            let card = RECT { top: card.top - up, bottom: card.bottom - up, ..*card };
-            look::round(dc, card, look.px(10), look.colours.card, None);
-            if look.colours.contrast {
-                look::round(dc, card, look.px(10), look.colours.text, Some(1.0));
+        let (up, c) = (self.scroll.get(), &look.colours);
+        let at = |area: &RECT| RECT { top: area.top - up, bottom: area.bottom - up, ..*area };
+        let shapes = self.shapes.borrow();
+        for card in &shapes.cards {
+            look::round(dc, at(card), look.px(10), c.card, None);
+            look::round(dc, at(card), look.px(10), c.line, Some(1.0));
+        }
+        for line in &shapes.lines {
+            // SAFETY: as above.
+            unsafe { FillRect(dc, &at(line), look.line) };
+        }
+        for area in &shapes.boxes {
+            look::round(dc, at(area), look.px(7), c.button, None);
+            // SAFETY: a plain question, and at most one page has one box.
+            let typing = with(|ui| ui.number_of(|i| matches!(i, Item::Typed | Item::TypedTown | Item::SearchClips)))
+                .is_some_and(|id| unsafe { GetDlgCtrlID(GetFocus()) } == id as i32);
+            if typing || c.contrast {
+                look::round(dc, at(area), look.px(7), c.text, Some(look.px(if typing { 2 } else { 1 }) as f32));
+            }
+            if with(|ui| ui.number_of(|i| matches!(i, Item::SearchClips))).is_some() {
+                let glass = RECT { left: area.right - look.px(GLASS), ..at(area) };
+                look::write(dc, look.arrow, c.dim, "\u{E721}", glass, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
             }
         }
+    }
+
+    /// A dropdown, closed. Windows still handles it; only its looks are ours.
+    fn draw_choice(&self, control: HWND) {
+        let look = self.look();
+        let c = &look.colours;
+        let mut paint = PAINTSTRUCT::default();
+        let mut area = RECT::default();
+        let mut text = [0u16; 200];
+        // SAFETY: the control is live and this thread's, and the buffer holds the longest choice.
+        unsafe {
+            let chosen = SendMessageW(control, CB_GETCURSEL, None, None).0;
+            let which = Some(WPARAM(chosen as usize));
+            let length = if chosen < 0 { 0 } else { SendMessageW(control, CB_GETLBTEXTLEN, which, None).0 };
+            if (1..text.len() as isize).contains(&length) {
+                SendMessageW(control, CB_GETLBTEXT, which, Some(LPARAM(text.as_mut_ptr() as isize)));
+            }
+            let text = String::from_utf16_lossy(&text[..length.clamp(0, 199) as usize]);
+            let _ = GetClientRect(control, &mut area);
+            let dc = BeginPaint(control, &mut paint);
+            FillRect(dc, &area, look.card);
+            look::round(dc, area, look.px(7), if self.hot.get() == control { c.hot } else { c.button }, None);
+            let hidden = SendMessageW(control, WM_QUERYUISTATE, None, None).0 as u32 & UISF_HIDEFOCUS != 0;
+            let keyboard = GetFocus() == control && !hidden;
+            if keyboard || c.contrast {
+                look::round(dc, area, look.px(7), c.text, Some(look.px(if keyboard { 2 } else { 1 }) as f32));
+            }
+            let words = RECT { left: area.left + look.px(12), right: area.right - look.px(32), ..area };
+            look::write(dc, look.text, c.text, &text, words, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            let arrow = RECT { left: area.right - look.px(32), ..area };
+            look::write(dc, look.arrow, c.dim, "\u{E70D}", arrow, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            let _ = EndPaint(control, &paint);
+        }
+    }
+
+    /// One of a dropdown's choices, in its open list.
+    fn draw_option(&self, item: &DRAWITEMSTRUCT) {
+        let look = self.look();
+        let c = &look.colours;
+        let state = |is: ODS_FLAGS| item.itemState.0 & is.0 != 0;
+        // The closed one is all drawn in `draw_choice`.
+        if state(ODS_COMBOBOXEDIT) || item.itemID == u32::MAX {
+            return;
+        }
+        let mut text = [0u16; 200];
+        // SAFETY: the control is live, the buffer holds the longest choice, and Windows lends the surface.
+        let chosen = unsafe {
+            let which = Some(WPARAM(item.itemID as usize));
+            if SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, which, None).0 < text.len() as isize {
+                SendMessageW(item.hwndItem, CB_GETLBTEXT, which, Some(LPARAM(text.as_mut_ptr() as isize)));
+            }
+            FillRect(item.hDC, &item.rcItem, look.button);
+            SendMessageW(item.hwndItem, CB_GETCURSEL, None, None).0 == item.itemID as isize
+        };
+        let length = text.iter().position(|&c| c == 0).unwrap_or(0);
+        let area = item.rcItem;
+        let gap = look.px(3);
+        let inside = RECT { left: area.left + gap, top: area.top + gap / 2, right: area.right - gap, bottom: area.bottom - gap / 2 };
+        let ink = if chosen && c.contrast { c.on_accent } else { c.text };
+        if state(ODS_SELECTED) || chosen && c.contrast {
+            look::round(item.hDC, inside, look.px(5), if c.contrast { c.accent } else { c.hot }, None);
+        }
+        let words = RECT { left: area.left + look.px(12), ..area };
+        look::write(item.hDC, look.text, ink, &String::from_utf16_lossy(&text[..length]), words, DT_SINGLELINE | DT_VCENTER);
     }
 
     /// A page's name in the list.
@@ -524,8 +747,15 @@ impl Ui {
         if state(ODS_FOCUS) && !state(ODS_NOFOCUSRECT) {
             look::round(dc, area, look.px(7), c.text, Some(look.px(2) as f32));
         }
-        area.left += look.px(12);
+        if chosen && !c.contrast {
+            let (middle, half) = ((area.top + area.bottom) / 2, look.px(8));
+            let mark = RECT { right: area.left + look.px(3), top: middle - half, bottom: middle + half, ..area };
+            look::round(dc, mark, look.px(2), c.accent, None);
+        }
+        area.left += look.px(14);
         let colour = if chosen && c.contrast { c.on_accent } else if chosen { c.text } else { c.dim };
+        look::write(dc, look.icons, colour, &page.icon.to_string(), area, DT_SINGLELINE | DT_VCENTER);
+        area.left += look.px(28);
         look::write(dc, look.text, colour, page.name, area, DT_SINGLELINE | DT_VCENTER);
     }
 
@@ -543,16 +773,22 @@ impl Ui {
         let text = String::from_utf16_lossy(&text[..length as usize]);
         // SAFETY: Windows lends the surface for this call.
         unsafe { FillRect(dc, &area, look.card) };
+        let hot = draw.uItemState.contains(CDIS_HOT);
         let keyboard = draw.uItemState.contains(CDIS_FOCUS) && draw.uItemState.contains(CDIS_SHOWKEYBOARDCUES);
         if style != BS_AUTOCHECKBOX {
             let id = draw.hdr.idFrom.wrapping_sub(FIRST);
             let main = matches!(self.items.borrow().get(id), Some(Item::Install(_)));
-            let (fill, ink) = if main { (c.accent, c.on_accent) } else { (c.button, c.text) };
+            let (fill, ink) = if main { (c.accent, c.on_accent) } else { (if hot { c.hot } else { c.button }, c.text) };
             look::round(dc, area, look.px(7), fill, None);
             if keyboard || c.contrast {
                 look::round(dc, area, look.px(7), c.text, Some(look.px(if keyboard { 2 } else { 1 }) as f32));
             }
             return look::write(dc, look.text, ink, &text, area, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        }
+        if hot && !c.contrast {
+            let gap = look.px(4);
+            let inside = RECT { left: area.left + gap, top: area.top, right: area.right - gap, bottom: area.bottom };
+            look::round(dc, inside, look.px(7), c.hot_row, None);
         }
         let (name, about) = text.split_once('\n').unwrap_or((&text, ""));
         let words = RECT { left: area.left + look.px(PAD), top: area.top + look.px(PAD - 2), ..area };
@@ -592,11 +828,16 @@ struct Builder {
     width: i32,
     y: i32,
     items: Vec<Item>,
-    cards: Vec<RECT>,
+    shapes: Shapes,
+    town: String,
+    /// What's searched for in what was copied.
+    query: String,
+    /// The last text put on the page: in a row with one, what the row is about.
+    about: HWND,
 }
 
 impl Builder {
-    fn new(page: HWND, look: Rc<Look>, text: &str) -> Self {
+    fn new(page: HWND, look: Rc<Look>, text: &str, town: String, query: String) -> Self {
         let mut inside = RECT::default();
         // Always leaves room for the scroll bar, so pages with and without one look the same.
         // SAFETY: the page is live.
@@ -606,7 +847,8 @@ impl Builder {
         };
         let left = look.px(EDGE);
         let width = inside.right - inside.left - bar - 2 * left;
-        Self { page, values: Values::read(text), left, width, y: look.px(20), look, items: vec![], cards: vec![] }
+        let (values, y, about) = (Values::read(text), look.px(20), HWND::default());
+        Self { page, values, left, width, y, look, items: vec![], shapes: Shapes::default(), town, query, about }
     }
 
     fn page(&mut self, page: &'static islet_core::pages::Page) {
@@ -614,6 +856,11 @@ impl Builder {
         self.words(ON_BACK, look.title, page.name, self.left, self.width);
         self.y += look.px(4);
         self.words(ON_BACK_DIM, look.small, page.about, self.left, self.width);
+        if page.name == LISTENING {
+            self.y += look.px(20);
+            let owner = with(|ui| ui.window);
+            self.y += listening::put(owner, self.page, STATS, look.clone(), (self.left, self.y, self.width));
+        }
         for group in page.groups {
             self.y += look.px(20);
             if !group.name.is_empty() {
@@ -623,12 +870,22 @@ impl Builder {
             let top = self.y;
             // Room for the card's round corners.
             self.y += look.px(4);
-            for row in group.rows {
+            for (i, row) in group.rows.iter().enumerate() {
+                if i > 0 {
+                    self.line();
+                }
                 self.row(row);
             }
             self.y += look.px(4);
-            self.cards.push(RECT { left: self.left, top, right: self.left + self.width, bottom: self.y });
+            self.shapes.cards.push(RECT { left: self.left, top, right: self.left + self.width, bottom: self.y });
         }
+    }
+
+    /// Between two rows.
+    fn line(&mut self) {
+        let (inset, top) = (self.look.px(PAD), self.y);
+        self.y += self.look.px(1);
+        self.shapes.lines.push(RECT { left: self.left + inset, top, right: self.left + self.width - inset, bottom: self.y });
     }
 
     fn row(&mut self, row: &'static Row) {
@@ -650,14 +907,21 @@ impl Builder {
                     self.words(ON_CARD_DIM, look.small, row.about, self.left + look.px(PAD), self.width - 2 * look.px(PAD));
                     self.y += look.px(PAD);
                 }
-                for (process, shown, rule) in apps {
+                for (i, (process, shown, rule)) in apps.into_iter().enumerate() {
+                    if i > 0 {
+                        self.line();
+                    }
                     let about = if shown == process { String::new() } else { format!("{process}.exe") };
                     let chosen = Rule::ALL.iter().position(|r| *r == rule);
                     self.choice(&shown, &about, Item::App(process), &["Default", "Hide the island", "Show the island"], chosen);
                 }
             }
-            Kind::AddApp => self.add_app(row),
+            Kind::AddApp => self.type_in(row.name, row.about, "", Item::Typed, Some(("Add", Item::AddApp))),
+            Kind::Town => self.town_row(row.about),
             Kind::Update => self.update(),
+            Kind::ClearListening => self.buttons(row.name, row.about, &[("Clear", Item::ClearListening)]),
+            Kind::ClearClips => self.buttons(row.name, row.about, &[("Clear", Item::ClearClips)]),
+            Kind::Clips => self.clips(row.name),
             Kind::Open(button, place) => self.buttons(row.name, row.about, &[(button, Item::Open(*place))]),
         }
     }
@@ -685,7 +949,7 @@ impl Builder {
         }
         let (_, height) = self.look.measure(font, text, width);
         let made = child(self.page, WINDOW_EX_STYLE(0), w!("STATIC"), text, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_NOPREFIX), id);
-        self.put(made, font, x, self.y, width, height);
+        self.about = self.put(made, font, x, self.y, width, height).unwrap_or_default();
         self.y += height;
     }
 
@@ -696,7 +960,7 @@ impl Builder {
         } else {
             look.measure(look.small, row.about, about_width(&look, self.width)).1 + look.px(2)
         };
-        let height = look.px(2 * PAD + 17) + about;
+        let height = (look.px(2 * PAD + 17) + about).max(look.px(ROW));
         let text = if row.about.is_empty() { row.name.to_string() } else { format!("{}\n{}", row.name, row.about) };
         let id = self.number(item);
         let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((BS_AUTOCHECKBOX | BS_NOTIFY) as u32);
@@ -719,13 +983,13 @@ impl Builder {
         if !about.is_empty() {
             let name_at = std::mem::replace(&mut self.y, after);
             self.words(ON_CARD_DIM, look.small, about, x, width);
-            let end = std::mem::replace(&mut self.y, name_at);
+            let (end, about) = (std::mem::replace(&mut self.y, name_at), self.about);
             self.words(ON_CARD, look.text, name, x, width);
-            self.y = end;
+            (self.y, self.about) = (end, about);
         } else {
             self.words(ON_CARD, look.text, name, x, width);
         }
-        self.y = (self.y + look.px(PAD)).max(top + look.px(48));
+        self.y = (self.y + look.px(PAD)).max(top + look.px(ROW));
         (top + self.y) / 2
     }
 
@@ -734,30 +998,35 @@ impl Builder {
         let width = look.px(COMBO);
         let middle = self.left_words(name, about, width);
         let id = self.number(item);
-        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32);
         let made = child(self.page, WINDOW_EX_STYLE(0), w!("COMBOBOX"), "", style, id);
-        let (x, h) = (self.left + self.width - look.px(PAD) - width, look.px(28));
+        let (x, h) = (self.left + self.width - look.px(PAD) - width, look.px(CONTROL));
         // The height is that of the open list.
-        let Some(control) = self.put(made, look.text, x, middle - h / 2, width, look.px(240)) else { return };
+        let Some(control) = self.put(made, look.text, x, middle - h / 2, width, look.px(280)) else { return };
         // SAFETY: the control is live and this thread's, and copies the names.
         unsafe {
             for name in choices {
                 SendMessageW(control, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(*name).as_ptr() as isize)));
             }
             SendMessageW(control, CB_SETCURSEL, Some(WPARAM(chosen.unwrap_or(usize::MAX))), None);
-            if !look.colours.contrast {
-                let _ = SetWindowTheme(control, w!("DarkMode_CFD"), None);
-                let mut parts = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
-                if GetComboBoxInfo(control, &mut parts).is_ok() {
-                    let _ = SetWindowTheme(parts.hwndList, w!("DarkMode_Explorer"), None);
-                }
+            // Around what's chosen Windows adds three pixels at each side.
+            SendMessageW(control, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM((h - 6) as isize)));
+            SendMessageW(control, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(look.px(32) as isize)));
+            let _ = SetWindowSubclass(control, Some(on_choice), 0, 0);
+            let mut parts = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+            if !look.colours.contrast && GetComboBoxInfo(control, &mut parts).is_ok() {
+                let _ = SetWindowTheme(parts.hwndList, w!("DarkMode_Explorer"), None);
+                // Windows 10 has neither, and says so.
+                let (round, edge) = (DWMWCP_ROUNDSMALL, look.colours.hot);
+                let _ = DwmSetWindowAttribute(parts.hwndList, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), 4);
+                let _ = DwmSetWindowAttribute(parts.hwndList, DWMWA_BORDER_COLOR, (&raw const edge).cast(), 4);
             }
         }
     }
 
     fn buttons(&mut self, name: &str, about: &str, buttons: &[(&str, Item)]) {
         let look = self.look.clone();
-        let (gap, h) = (look.px(8), look.px(30));
+        let (gap, h) = (look.px(8), look.px(CONTROL));
         let widths: Vec<_> = buttons.iter().map(|b| look.measure(look.text, b.0, i32::MAX / 2).0 + look.px(28)).collect();
         let all = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1);
         let middle = self.left_words(name, about, all);
@@ -775,21 +1044,62 @@ impl Builder {
         self.put(made, self.look.text, x, y, w, h);
     }
 
-    fn add_app(&mut self, row: &Row) {
+    fn town_row(&mut self, about: &str) {
+        if let Some(town) = self.values.town() {
+            let name = if town.name.is_empty() { format!("{:.2}, {:.2}", town.latitude, town.longitude) } else { town.name };
+            return self.buttons(&name, about, &[("Remove", Item::ForgetTown)]);
+        }
+        let about = match &*search() {
+            Search::Looking => "Looking\u{2026}",
+            Search::Failed(why) => why,
+            _ => about,
+        };
+        let typed = self.town.clone();
+        self.type_in("Town", about, &typed, Item::TypedTown, Some(("Find", Item::FindTown)));
+    }
+
+    /// A box to type in, and perhaps a button beside it.
+    fn type_in(&mut self, name: &str, about: &str, typed: &str, item: Item, button: Option<(&str, Item)>) {
         let look = self.look.clone();
-        let (box_width, add, gap, h) = (look.px(COMBO), look.px(64), look.px(8), look.px(30));
-        let middle = self.left_words(row.name, row.about, box_width + gap + add);
-        let x = self.left + self.width - look.px(PAD) - add - gap - box_width;
-        let id = self.number(Item::Typed);
-        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-        let made = child(self.page, WINDOW_EX_STYLE(0), w!("EDIT"), "", style, id);
-        let line = look.measure(look.text, "Ag", 1000).1 + look.px(6);
-        if let Some(control) = self.put(made, look.text, x, middle - line / 2, box_width, line) {
+        let (box_width, add, gap, h) = (look.px(COMBO), look.px(64), look.px(8), look.px(CONTROL));
+        let beside = if button.is_some() { gap + add } else { 0 };
+        let middle = self.left_words(name, about, box_width + beside);
+        let x = self.left + self.width - look.px(PAD) - beside - box_width;
+        self.shapes.boxes.push(RECT { left: x, top: middle - h / 2, right: x + box_width, bottom: middle - h / 2 + h });
+        let id = self.number(item);
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        let made = child(self.page, WINDOW_EX_STYLE(0), w!("EDIT"), typed, style, id);
+        let (line, inset) = (look.measure(look.text, "Ag", 1000).1, look.px(10));
+        // Without a button it's for searching.
+        let end = if button.is_some() { inset } else { look.px(GLASS) };
+        if let Some(control) = self.put(made, look.text, x + inset, middle - line / 2, box_width - inset - end, line) {
             // SAFETY: the control is live and this thread's.
             unsafe { SendMessageW(control, EM_LIMITTEXT, Some(WPARAM(260)), None) };
         }
-        let id = self.number(Item::AddApp);
-        self.button("Add", id, x + box_width + gap, middle - h / 2, add, h);
+        if let Some((button, act)) = button {
+            let id = self.number(act);
+            self.button(button, id, x + box_width + gap, middle - h / 2, add, h);
+        }
+    }
+
+    /// What was copied, with a box to search it.
+    fn clips(&mut self, name: &str) {
+        let look = self.look.clone();
+        let query = std::mem::take(&mut self.query);
+        // The about is replaced with how many there are.
+        self.type_in(name, " ", &query, Item::SearchClips, None);
+        let count = self.about;
+        self.line();
+        self.y += look.px(4);
+        let id = self.number(Item::Clips);
+        let style = (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32;
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(style);
+        let made = child(self.page, WINDOW_EX_STYLE(0), w!("LISTBOX"), name, style, id);
+        let (x, height) = (self.left + look.px(4), clips::height(&look));
+        if let Some(list) = self.put(made, look.text, x, self.y, self.width - look.px(8), height) {
+            clips::fill(list, count, look, query);
+        }
+        self.y += height;
     }
 
     fn update(&mut self) {
@@ -832,9 +1142,13 @@ unsafe extern "system" fn on_window(window: HWND, message: u32, w: WPARAM, l: LP
             WM_COMMAND if w.0 & 0xFFFF == IDCANCEL.0 as usize => _ = DestroyWindow(window),
             // Enter, in the box for an app's name.
             WM_COMMAND if w.0 & 0xFFFF == IDOK.0 as usize => with(|ui| {
-                let typed = ui.number_of(|i| matches!(i, Item::Typed));
-                if typed.is_some_and(|id| GetDlgCtrlID(GetFocus()) == id as i32) {
+                let typing = |wanted| ui.number_of(wanted).is_some_and(|id| GetDlgCtrlID(GetFocus()) == id as i32);
+                if typing(|i| matches!(i, Item::Typed)) {
                     ui.add_app();
+                } else if typing(|i| matches!(i, Item::TypedTown)) {
+                    ui.find_town();
+                } else if typing(|i| matches!(i, Item::SearchClips)) || typing(|i| matches!(i, Item::Clips)) {
+                    clips::copy_chosen();
                 }
             }),
             WM_DRAWITEM => with(|ui| ui.draw_name(&*(l.0 as *const DRAWITEMSTRUCT))),
@@ -856,7 +1170,10 @@ unsafe extern "system" fn on_window(window: HWND, message: u32, w: WPARAM, l: LP
             }),
             WM_DPICHANGED => with(|ui| ui.relook(Some(*(l.0 as *const RECT)))),
             WM_SYSCOLORCHANGE => with(|ui| ui.relook(Some(place_of(window)))),
-            WM_SAID => with(Ui::show_page),
+            WM_SAID => with(Ui::said),
+            WM_PAGE => with(|ui| ui.go_to(w.0)),
+            listening::WM_READ => listening::news(),
+            listening::WM_TALLER => with(Ui::show_page),
             WM_UPDATED => {
                 let _ = DestroyWindow(window);
                 // The new version's own window.
@@ -871,6 +1188,11 @@ unsafe extern "system" fn on_window(window: HWND, message: u32, w: WPARAM, l: LP
     LRESULT(0)
 }
 
+/// Brings part of a control on the page into view.
+pub fn show_part(control: HWND, top: i32, bottom: i32) {
+    with(|ui| ui.reveal_part(control, top, bottom));
+}
+
 fn place_of(window: HWND) -> RECT {
     let mut place = RECT::default();
     // SAFETY: the window is live.
@@ -878,10 +1200,42 @@ fn place_of(window: HWND) -> RECT {
     place
 }
 
+/// A dropdown. Windows paints some changes right away in its own way, so those are painted over.
+unsafe extern "system" fn on_choice(control: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    // SAFETY: as above.
+    unsafe {
+        match message {
+            WM_PAINT => {
+                with(|ui| ui.draw_choice(control));
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_MOUSEMOVE if with(|ui| ui.hot.replace(control) != control) => {
+                let size = size_of::<TRACKMOUSEEVENT>() as u32;
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size, dwFlags: TME_LEAVE, hwndTrack: control, dwHoverTime: 0 });
+            }
+            WM_MOUSEMOVE => return DefSubclassProc(control, message, w, l),
+            WM_MOUSELEAVE => with(|ui| ui.hot.set(HWND::default())),
+            _ => {}
+        }
+        let answer = DefSubclassProc(control, message, w, l);
+        let shows = [
+            WM_MOUSEMOVE, WM_MOUSELEAVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SETFOCUS, WM_KILLFOCUS, WM_KEYDOWN, WM_CHAR,
+            WM_UPDATEUISTATE, CB_SETCURSEL, WM_COMMAND,
+        ];
+        if shows.contains(&message) {
+            let _ = InvalidateRect(Some(control), None, false);
+        }
+        answer
+    }
+}
+
 unsafe extern "system" fn on_page(page: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: as above.
     unsafe {
         match message {
+            WM_DRAWITEM if (*(l.0 as *const DRAWITEMSTRUCT)).CtlType == ODT_LISTBOX => clips::draw(&*(l.0 as *const DRAWITEMSTRUCT)),
+            WM_DRAWITEM => with(|ui| ui.draw_option(&*(l.0 as *const DRAWITEMSTRUCT))),
             WM_COMMAND => with(|ui| ui.act(w.0 & 0xFFFF, (w.0 >> 16) as u32, HWND(l.0 as _))),
             WM_NOTIFY if (*(l.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
                 let draw = &*(l.0 as *const NMCUSTOMDRAW);
@@ -915,7 +1269,8 @@ unsafe extern "system" fn on_page(page: HWND, message: u32, w: WPARAM, l: LPARAM
                     let look = ui.look();
                     SetTextColor(dc, look.colours.text);
                     SetBkColor(dc, look.colours.button);
-                    LRESULT(look.button.0 as isize)
+                    // The list on the page is part of its card. A dropdown's isn't on the page.
+                    LRESULT(if message == WM_CTLCOLORLISTBOX && IsChild(page, HWND(l.0 as _)).as_bool() { look.card } else { look.button }.0 as isize)
                 });
             }
             WM_VSCROLL => with(|ui| ui.scroll_bar(SCROLLBAR_COMMAND((w.0 & 0xFFFF) as i32))),

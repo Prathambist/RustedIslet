@@ -51,6 +51,7 @@ impl Drop for Picture {
 }
 
 const PREMULTIPLIED_ARGB: i32 = 0xE200B;
+const OPAQUE_RGB: i32 = 0x22009;
 
 /// Sizes are in units; the scale turns them into pixels.
 pub struct Canvas {
@@ -58,6 +59,8 @@ pub struct Canvas {
     pub width: i32,
     pub height: i32,
     pub scale: f64,
+    /// It's on something light, so what's white elsewhere is black.
+    pub on_light: bool,
     dib: HBITMAP,
     replaced: HGDIOBJ,
     image: *mut GpBitmap,
@@ -70,6 +73,8 @@ pub struct Canvas {
     pixels: *mut u32,
     /// Where the units start, in pixels, and how big one is.
     placed: (f64, f64, f64),
+    /// The columns of pixels that text may touch, as `clip` only holds for the rest.
+    sides: (i32, i32),
     writer: Writer,
 }
 
@@ -112,6 +117,7 @@ impl Canvas {
                 width,
                 height,
                 scale,
+                on_light: false,
                 dib,
                 replaced: SelectObject(dc, dib.into()),
                 image: null_mut(),
@@ -121,6 +127,7 @@ impl Canvas {
                 fading: null_mut(),
                 pixels: bits.cast(),
                 placed: (0.0, 0.0, scale),
+                sides: (0, width),
                 writer: Writer::new()?,
             };
             check(GdipCreateBitmapFromScan0(
@@ -168,8 +175,62 @@ impl Canvas {
         self.round(area, radius);
         // SAFETY: as above, for `brush` and `path` too.
         unsafe {
-            GdipSetSolidFillColor(self.brush, fade(argb, opacity));
+            GdipSetSolidFillColor(self.brush, self.ink(argb, opacity));
             GdipFillPath(self.graphics, self.brush.cast(), self.path);
+        }
+    }
+
+    /// A shape in colours that turn into each other, from the left or the top, each with its place
+    /// from 0 to 1. With `edge` only a line along its inside, that thick.
+    pub fn shade(&mut self, area: Rect, radius: f64, across: bool, colours: &[(f32, u32)], edge: Option<f64>, opacity: f64) {
+        let half = edge.unwrap_or(0.0) / 2.0;
+        self.round(Rect { x: area.x + half, y: area.y + half, w: area.w - half * 2.0, h: area.h - half * 2.0 }, radius - half);
+        let start = PointF { X: area.x as f32, Y: area.y as f32 };
+        let end = if across {
+            PointF { X: (area.x + area.w) as f32, ..start }
+        } else {
+            PointF { Y: (area.y + area.h) as f32, ..start }
+        };
+        let argb: Vec<u32> = colours.iter().map(|c| fade(c.1, opacity)).collect();
+        let places: Vec<f32> = colours.iter().map(|c| c.0).collect();
+        let (mut brush, mut pen) = (null_mut(), null_mut());
+        // SAFETY: as above. Both are deleted once, and what can't be made each call refuses as null.
+        unsafe {
+            GdipCreateLineBrush(&start, &end, 0, 0, WrapModeTileFlipXY, &mut brush);
+            GdipSetLinePresetBlend(brush, argb.as_ptr(), places.as_ptr(), argb.len() as i32);
+            match edge {
+                Some(width) => {
+                    GdipCreatePen2(brush.cast(), width as f32, UnitWorld, &mut pen);
+                    GdipDrawPath(self.graphics, pen, self.path);
+                    GdipDeletePen(pen);
+                }
+                None => _ = GdipFillPath(self.graphics, brush.cast(), self.path),
+            }
+            GdipDeleteBrush(brush.cast());
+        }
+    }
+
+    /// A shape filled with a picture `across` cells wide, from its top left. Each cell is `size` units.
+    pub fn cells(&mut self, area: Rect, radius: f64, cells: &mut [u32], across: usize, size: f64, opacity: f64) {
+        let down = cells.len() / across.max(1);
+        if down == 0 {
+            return;
+        }
+        self.fading(opacity);
+        self.round(area, radius);
+        let (across, down) = (across as i32, down as i32);
+        let (mut image, mut brush) = (null_mut(), null_mut());
+        // SAFETY: as above. The cells fill the size given and outlive the image, and what can't be
+        // made each call refuses as null.
+        unsafe {
+            GdipCreateBitmapFromScan0(across, down, across * 4, OPAQUE_RGB, Some(cells.as_mut_ptr().cast()), &mut image);
+            GdipCreateTextureIA(image.cast(), self.fading, 0.0, 0.0, across as f32, down as f32, &mut brush);
+            GdipScaleTextureTransform(brush, size as f32, size as f32, MatrixOrderPrepend);
+            GdipSetInterpolationMode(self.graphics, InterpolationModeNearestNeighbor);
+            GdipFillPath(self.graphics, brush.cast(), self.path);
+            GdipSetInterpolationMode(self.graphics, InterpolationModeDefault);
+            GdipDeleteBrush(brush.cast());
+            GdipDisposeImage(image.cast());
         }
     }
 
@@ -184,7 +245,7 @@ impl Canvas {
             GdipAddPathArc(self.path, x, y, size, size, -90.0, sweep);
             GdipAddPathArc(self.path, x + width, y + width, inner, inner, sweep - 90.0, -sweep);
             GdipClosePathFigure(self.path);
-            GdipSetSolidFillColor(self.brush, fade(argb, opacity));
+            GdipSetSolidFillColor(self.brush, self.ink(argb, opacity));
             GdipFillPath(self.graphics, self.brush.cast(), self.path);
         }
     }
@@ -195,7 +256,7 @@ impl Canvas {
         let mut pen = null_mut();
         // SAFETY: as above. The pen is deleted once, and if it can't be made each call refuses null.
         unsafe {
-            GdipCreatePen1(fade(argb, opacity), width as f32, UnitWorld, &mut pen);
+            GdipCreatePen1(self.ink(argb, opacity), width as f32, UnitWorld, &mut pen);
             GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
             GdipSetPenLineJoin(pen, LineJoinRound);
             GdipDrawLines(self.graphics, pen, points.as_ptr(), points.len() as i32);
@@ -203,20 +264,13 @@ impl Canvas {
         }
     }
 
-    /// Covers an area completely, also outside the last `clip`.
-    pub fn wipe(&mut self, area: Rect, argb: u32) {
+    /// Empties an area, and keeps what follows inside it instead of the last `clip`.
+    pub fn wipe(&mut self, area: Rect) {
+        let (x, y, w, h) = (area.x as f32, area.y as f32, area.w as f32, area.h as f32);
         // SAFETY: as above.
         unsafe {
-            GdipResetClip(self.graphics);
-            GdipSetSolidFillColor(self.brush, argb);
-            GdipFillRectangle(
-                self.graphics,
-                self.brush.cast(),
-                area.x as f32,
-                area.y as f32,
-                area.w as f32,
-                area.h as f32,
-            );
+            GdipSetClipRect(self.graphics, x, y, w, h, CombineModeReplace);
+            GdipGraphicsClear(self.graphics, 0);
         }
     }
 
@@ -227,23 +281,18 @@ impl Canvas {
         unsafe { GdipSetClipPath(self.graphics, self.path, CombineModeReplace) };
     }
 
+    /// Keeps the text that follows between two places, or with `None` only on the picture.
+    pub fn text_between(&mut self, sides: Option<(f64, f64)>) {
+        let (start, _, scale) = self.placed;
+        let pixel = |x: f64| ((start + x * scale).round() as i32).clamp(0, self.width);
+        self.sides = sides.map_or((0, self.width), |(from, to)| (pixel(from), pixel(to)));
+    }
+
     pub fn picture(&mut self, picture: &Picture, area: Rect, opacity: f64) {
         let mut fading = null_mut();
         if opacity < 1.0 {
-            let mut m = [0.0; 25];
-            (m[0], m[6], m[12], m[18], m[24]) = (1.0, 1.0, 1.0, opacity.max(0.0) as f32, 1.0);
+            self.fading(opacity);
             fading = self.fading;
-            // SAFETY: `fading` is live until `drop`, and the matrix is copied.
-            unsafe {
-                GdipSetImageAttributesColorMatrix(
-                    fading,
-                    ColorAdjustTypeDefault,
-                    true,
-                    &ColorMatrix { m },
-                    null_mut(),
-                    ColorMatrixFlagsDefault,
-                );
-            }
         }
         let size = picture.size as f32;
         let (x, y, w, h) = (area.x as f32, area.y as f32, area.w as f32, area.h as f32);
@@ -268,6 +317,20 @@ impl Canvas {
         }
     }
 
+    /// Sets how much pictures show.
+    fn fading(&mut self, opacity: f64) {
+        let mut m = [0.0; 25];
+        (m[0], m[6], m[12], m[18], m[24]) = (1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0) as f32, 1.0);
+        let (matrix, kind) = (ColorMatrix { m }, ColorAdjustTypeDefault);
+        // SAFETY: `fading` is live until `drop`, and the matrix is copied.
+        unsafe { GdipSetImageAttributesColorMatrix(self.fading, kind, true, &matrix, null_mut(), ColorMatrixFlagsDefault) };
+    }
+
+    fn ink(&self, argb: u32, opacity: f64) -> u32 {
+        let turned = self.on_light && argb & 0xFF_FFFF == 0xFF_FFFF;
+        fade(if turned { argb & 0xFF00_0000 } else { argb }, opacity)
+    }
+
     /// One line of text, cut short if too long, centred on the area's height.
     pub fn text(&mut self, text: &[u16], font: Font, area: Rect, align: Align, argb: u32, opacity: f64) {
         self.lit_text(text, font, area, align, fade(argb, opacity), 1.0, Light::default());
@@ -281,6 +344,7 @@ impl Canvas {
     /// `zoom` grows it from the top left corner of its area. The light's edges are in units.
     #[allow(clippy::too_many_arguments)]
     pub fn lit_text(&mut self, text: &[u16], font: Font, area: Rect, align: Align, argb: u32, zoom: f64, light: Light) {
+        let argb = self.ink(argb, 1.0);
         let (x, y, scale) = self.placed;
         // SAFETY: `graphics` is live, and once flushed nothing else touches the pixels, which are
         // as many as the picture was made with.
@@ -292,7 +356,7 @@ impl Canvas {
         // A line that moves would shake if its letters kept to whole rows.
         let still = scale == self.scale && light.edges.is_none();
         let origin = (x + area.x * scale, y + area.y * scale);
-        let page = Page { pixels, width: self.width as usize, origin, scale: scale * zoom, still };
+        let page = Page { pixels, width: self.width as usize, sides: self.sides, origin, scale: scale * zoom, still };
         let area = (0.0, 0.0, area.w as f32, area.h as f32);
         // If it fails, that text is missing until the next drawing.
         let _ = self.writer.write(page, text, font, area, align, argb, light);

@@ -61,6 +61,7 @@ pub fn sung(line: &Line, next: Option<i64>, time: i64) -> f64 {
 /// The artist and title without what web players add, such as "The Strokes - Selfless (Official
 /// Audio)" by "thestrokesVEVO".
 pub fn clean(artist: &str, title: &str, from_browser: bool) -> (String, String) {
+    let (given, channel) = (title, artist.to_string());
     let mut title = without_noise(title);
     let mut artist = artist.trim();
     if let Some(name) = strip_end(artist, "vevo") {
@@ -69,6 +70,17 @@ pub fn clean(artist: &str, title: &str, from_browser: bool) -> (String, String) 
         artist = name.trim();
     }
     let mut artist = artist.to_string();
+    if from_browser {
+        title = title.replace(" – ", " - ").replace(" — ", " - ");
+        // "Paramore: Still Into You" by a label, but not a "Suite: Judy Blue Eyes" by its own band.
+        if let Some((name, song)) = title.split_once(": ").filter(|_| !title.contains(" - ") && is_clip(&channel, given)) {
+            title = format!("{name} - {song}");
+        }
+        // "Artist - Song | A COLORS SHOW"
+        if let Some((song, _)) = title.split_once(" | ").filter(|(song, _)| song.contains(" - ")) {
+            title.truncate(song.len());
+        }
+    }
     if let Some((before, after)) = title.split_once(" - ").filter(|(before, _)| !before.is_empty()) {
         let (before, after) = (before.trim().to_string(), after.trim().to_string());
         if is_version(&after) {
@@ -79,6 +91,27 @@ pub fn clean(artist: &str, title: &str, from_browser: bool) -> (String, String) 
     }
     (artist, title)
 }
+
+/// Whether a video is the song's own film, which often starts before the song does. YouTube's
+/// "Artist - Topic" channels, lyric videos and "Official Audio" are the recording itself.
+pub fn is_clip(channel: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    !["lyric", "audio", "visualizer", "visualiser"].iter().any(|w| title.contains(w))
+        && strip_end(channel.trim(), "- topic").is_none()
+}
+
+/// Moves lyrics later, or earlier.
+pub fn shift(lines: &mut [Line], by: i64) {
+    for line in lines {
+        line.at += by;
+        for word in &mut line.words {
+            (word.begins, word.ends) = (word.begins + by, word.ends + by);
+        }
+    }
+}
+
+/// Lyrics, and the length of the recording they were timed to, or 0 if unknown.
+pub type Timed = (Vec<Line>, i64);
 
 /// Cuts brackets that only say what kind of recording or video it is.
 fn without_noise(title: &str) -> String {
@@ -120,7 +153,7 @@ fn strip_end<'a>(text: &'a str, end: &str) -> Option<&'a str> {
 }
 
 /// Letters and digits only, up to "feat. X", so the same name compares equal however it's written.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let text = text.to_lowercase();
     let guests = ["feat", "feat.", "ft", "ft.", "featuring"].iter().flat_map(|word| {
         text.match_indices(word).map(|(at, _)| at).filter(|&at| {
@@ -131,19 +164,67 @@ fn plain(text: &str) -> String {
     text[..end].chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// A song to look for, cleaned. The duration is in seconds, or 0 if unknown.
+/// A song to look for, cleaned. The duration is in ticks, or 0 if unknown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wanted {
     pub artist: String,
     pub title: String,
     pub album: String,
     pub duration: i64,
+    /// It's a music video's film.
+    pub clip: bool,
 }
 
 impl Wanted {
+    fn seconds(&self) -> i64 {
+        (self.duration + SECOND / 2) / SECOND
+    }
+
+    /// The lyrics as they go with this video. One longer than its song most likely begins with the
+    /// extra, so they come that much later.
+    // shortcut: wrong if the extra is at the end, which nothing here can tell. The owner can move them.
+    pub fn fit(&self, (mut lines, length): Timed) -> Vec<Line> {
+        let intro = self.duration - length;
+        if self.clip && length > 0 && intro > SECOND / 2 {
+            shift(&mut lines, intro);
+        }
+        lines
+    }
+
+    /// Where Apple's catalogue is asked for the song's cover.
+    pub fn itunes(&self) -> String {
+        let term = escape(format!("{} {}", self.artist, self.title).trim());
+        format!("/search?media=music&entity=song&limit=10&term={term}")
+    }
+
+    /// The cover's place on Apple's servers, from the song itself if it's there, else from another
+    /// version of it.
+    pub fn read_itunes(&self, answer: &str) -> Option<(String, String)> {
+        let answer: Value = serde_json::from_str(answer).ok()?;
+        let songs = answer["results"].as_array()?;
+        let word = |item: &Value, name: &str| item[name].as_str().unwrap_or("").to_string();
+        let mut found = songs.iter().filter(|i| self.same_song(&word(i, "trackName")) && self.same_artist(&word(i, "artistName")));
+        let first = found.clone().next()?;
+        let song = found.find(|i| plain(&word(i, "trackName")) == plain(&self.title)).unwrap_or(first);
+        let address = word(song, "artworkUrl100");
+        let (host, path) = address.strip_prefix("https://")?.split_once('/')?;
+        // Only ever there, whatever the answer says.
+        host.ends_with(".mzstatic.com").then(|| (host.into(), format!("/{}", path.replace("100x100bb", "300x300bb"))))
+    }
+
+    fn same_song(&self, name: &str) -> bool {
+        let (name, title) = (plain(name), plain(&self.title));
+        !name.is_empty() && !title.is_empty() && (name.starts_with(&title) || title.starts_with(&name))
+    }
+
+    fn same_artist(&self, by: &str) -> bool {
+        let (by, artist) = (plain(by), plain(&self.artist));
+        !artist.is_empty() && !by.is_empty() && (by.contains(&artist) || artist.contains(&by))
+    }
+
     pub fn better_lyrics(&self) -> String {
         let (s, a, al) = (escape(&self.title), escape(&self.artist), escape(&self.album));
-        format!("/getLyrics?s={s}&a={a}&al={al}&d={}", self.duration)
+        format!("/getLyrics?s={s}&a={a}&al={al}&d={}", self.seconds())
     }
 
     /// LRCLIB's exact match, which needs the duration.
@@ -151,7 +232,7 @@ impl Wanted {
         let album = if self.album.is_empty() { String::new() } else { format!("&album_name={}", escape(&self.album)) };
         let (title, artist) = (escape(&self.title), escape(&self.artist));
         (self.duration > 0)
-            .then(|| format!("/api/get?track_name={title}&artist_name={artist}{album}&duration={}", self.duration))
+            .then(|| format!("/api/get?track_name={title}&artist_name={artist}{album}&duration={}", self.seconds()))
     }
 
     pub fn lrclib_search(&self) -> String {
@@ -161,30 +242,27 @@ impl Wanted {
 
     /// The result for the same song whose length is closest. Another length is probably another
     /// recording, whose lines would be early or late all the way through.
-    pub fn pick(&self, results: &str) -> Option<Vec<Line>> {
+    pub fn pick(&self, results: &str) -> Option<Timed> {
         const FARTHEST: f64 = 3.0;
-        let (title, artist) = (plain(&self.title), plain(&self.artist));
         let results: Value = serde_json::from_str(results).ok()?;
         let gap = |item: &Value| {
-            let word = |name: &str| plain(item[name].as_str().unwrap_or(""));
-            let (name, by) = (word("trackName"), word("artistName"));
-            let same_song =
-                !name.is_empty() && !title.is_empty() && (name.starts_with(&title) || title.starts_with(&name));
-            let same_artist =
-                !artist.is_empty() && !by.is_empty() && (by.contains(&artist) || artist.contains(&by));
+            let word = |name: &str| item[name].as_str().unwrap_or("");
             // Search is loose, so without a length to compare the artist must match too.
-            if !same_song || !item["syncedLyrics"].is_string() || self.duration <= 0 && !same_artist {
+            if !self.same_song(word("trackName"))
+                || !item["syncedLyrics"].is_string()
+                || self.duration <= 0 && !self.same_artist(word("artistName"))
+            {
                 return None;
             }
             let length = item["duration"].as_f64().filter(|_| self.duration > 0);
-            Some(length.map_or(0.0, |l| (l - self.duration as f64).abs())).filter(|&g| g <= FARTHEST)
+            Some(length.map_or(0.0, |l| (l - self.duration as f64 / SECOND as f64).abs())).filter(|&g| g <= FARTHEST)
         };
         let close = results.as_array()?.iter().filter_map(|item| Some((gap(item)?, item)));
         lines_of(close.min_by(|a, b| a.0.total_cmp(&b.0))?.1)
     }
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     use std::fmt::Write;
     text.bytes().fold(String::new(), |mut made, b| {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -197,24 +275,28 @@ fn escape(text: &str) -> String {
 }
 
 /// One song from LRCLIB.
-pub fn read_lrclib(answer: &str) -> Option<Vec<Line>> {
+pub fn read_lrclib(answer: &str) -> Option<Timed> {
     lines_of(&serde_json::from_str(answer).ok()?)
 }
 
-fn lines_of(item: &Value) -> Option<Vec<Line>> {
+fn lines_of(item: &Value) -> Option<Timed> {
     if item["instrumental"] == true {
         return None;
     }
-    read_lrc(item["syncedLyrics"].as_str()?)
+    let length = item["duration"].as_f64().unwrap_or(0.0).clamp(0.0, 86_400.0);
+    Some((read_lrc(item["syncedLyrics"].as_str()?)?, (length * SECOND as f64) as i64))
 }
 
 /// Better Lyrics' answer. A weak match is likely another song.
-pub fn read_better_lyrics(answer: &str) -> Option<Vec<Line>> {
+pub fn read_better_lyrics(answer: &str) -> Option<Timed> {
     let answer: Value = serde_json::from_str(answer).ok()?;
     if answer["score"].as_f64().is_some_and(|score| score < 0.6) {
         return None;
     }
-    read_ttml(answer["ttml"].as_str()?)
+    let text = answer["ttml"].as_str()?;
+    let body = text.split_once("<body").and_then(|(_, after)| after.split_once('>'));
+    let length = body.and_then(|(body, _)| attribute(body, "dur")).and_then(clock_time);
+    Some((read_ttml(text)?, length.unwrap_or(0)))
 }
 
 /// "[mm:ss.xx] text" lines. One that repeats can have several times.
@@ -387,6 +469,10 @@ mod tests {
             ("Artist", "Song (Lyrics)", "Artist", "Song"),
             ("Artist", "Song (Part 2) [HD] (é", "Artist", "Song (Part 2) (é"),
             ("米津玄師", "打上花火", "米津玄師", "打上花火"),
+            ("Fueled By Ramen", "Paramore: Still Into You [OFFICIAL VIDEO]", "Paramore", "Still Into You"),
+            ("Crosby, Stills & Nash - Topic", "Suite: Judy Blue Eyes", "Crosby, Stills & Nash", "Suite: Judy Blue Eyes"),
+            ("Atlantic Records", "Ed Sheeran – Shape of You", "Ed Sheeran", "Shape of You"),
+            ("COLORS", "Doja Cat - Juicy | A COLORS SHOW", "Doja Cat", "Juicy"),
         ] {
             assert_eq!(clean(artist, title, true), (want_artist.into(), want_title.into()), "{title}");
         }
@@ -404,7 +490,7 @@ mod tests {
 
     #[test]
     fn asks_with_every_letter_safe_in_an_address() {
-        let wanted = Wanted { artist: "AC/DC & é".into(), title: "What? #1".into(), album: String::new(), duration: 200 };
+        let wanted = Wanted { artist: "AC/DC & é".into(), title: "What? #1".into(), album: String::new(), duration: 200 * SECOND, clip: false };
         assert_eq!(wanted.better_lyrics(), "/getLyrics?s=What%3F%20%231&a=AC%2FDC%20%26%20%C3%A9&al=&d=200");
         assert!(wanted.lrclib_get().unwrap().ends_with("&duration=200"));
         assert_eq!(Wanted { duration: 0, ..wanted }.lrclib_get(), None);
@@ -439,8 +525,8 @@ mod tests {
             { "trackName": "Something Else", "artistName": "The Strokes", "duration": 222, "syncedLyrics": "[00:01.00] other" }
         ]"#;
         let pick = |artist: &str, title: &str, duration| {
-            let wanted = Wanted { artist: artist.into(), title: title.into(), album: String::new(), duration };
-            wanted.pick(RESULTS).map(|l| text(&l[0]))
+            let wanted = Wanted { artist: artist.into(), title: title.into(), album: String::new(), duration: duration * SECOND, clip: false };
+            wanted.pick(RESULTS).map(|(l, _)| text(&l[0]))
         };
         assert_eq!(pick("The Strokes", "Selfless", 224).as_deref(), Some("album"));
         assert_eq!(pick("The Strokes", "Selfless (feat. X)", 259).as_deref(), Some("live"));
@@ -466,6 +552,42 @@ mod tests {
         assert_eq!(lines[0].words[2], Word { start: 12, end: 14, begins: seconds(12.091), ends: seconds(12.5) });
         assert_eq!(lines[0].words[3].end, 20);
         assert!(lines[2].words.is_empty());
+    }
+
+    #[test]
+    fn a_music_video_longer_than_its_song_has_its_lyrics_later() {
+        let answer = serde_json::json!({ "ttml": WORDS }).to_string();
+        let first = |clip, video| {
+            let wanted = Wanted { artist: "A".into(), title: "T".into(), album: String::new(), duration: seconds(video), clip };
+            let line = wanted.fit(read_better_lyrics(&answer).unwrap()).remove(0);
+            (line.at, line.words[0].begins)
+        };
+        // The song is 216.019 long.
+        assert_eq!(first(true, 220.019), (seconds(15.63), seconds(15.63)));
+        assert_eq!(first(true, 216.3), (seconds(11.63), seconds(11.63)));
+        assert_eq!(first(true, 200.0), (seconds(11.63), seconds(11.63)));
+        assert_eq!(first(false, 220.019), (seconds(11.63), seconds(11.63)));
+        assert_eq!(read_lrclib(r#"{ "duration": 211.5, "syncedLyrics": "[00:01.00] x" }"#).unwrap().1, seconds(211.5));
+        assert!(is_clip("ParamoreVEVO", "Paramore: Decode [OFFICIAL VIDEO]") && !is_clip("Prince - Topic", "Purple Rain"));
+        assert!(!is_clip("thestrokesVEVO", "The Strokes - Selfless (Official Audio)"));
+    }
+
+    #[test]
+    fn finds_the_songs_own_cover() {
+        let item = |name: &str, by: &str, art: &str| {
+            serde_json::json!({ "trackName": name, "artistName": by, "artworkUrl100": art })
+        };
+        let wanted = Wanted { artist: "Paramore".into(), title: "Decode".into(), album: String::new(), duration: 0, clip: true };
+        let find = |items: &[Value]| wanted.read_itunes(&serde_json::json!({ "results": items }).to_string());
+        let art = |n: u8| format!("https://is1-ssl.mzstatic.com/image/{n}/100x100bb.jpg");
+        let live = item("Decode (Live)", "Paramore", &art(1));
+        let want = |n: u8| Some(("is1-ssl.mzstatic.com".to_string(), format!("/image/{n}/300x300bb.jpg")));
+        assert_eq!(find(&[item("Decode", "Cover Band", &art(3)), live.clone(), item("Decode", "Paramore", &art(2))]), want(2));
+        assert_eq!(find(&[live]), want(1));
+        for address in ["https://evil.example/a", "http://is1-ssl.mzstatic.com/a", "https://evilmzstatic.com/a", ""] {
+            assert_eq!(find(&[item("Decode", "Paramore", address)]), None, "{address}");
+        }
+        assert_eq!(wanted.read_itunes("<html>"), None);
     }
 
     #[test]

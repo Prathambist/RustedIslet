@@ -1,12 +1,16 @@
 //! What the island and its Settings program both need from Windows.
 
+pub mod clipboard;
+pub mod clips;
 pub mod icon;
 pub mod web;
 
+use islet_core::date::{Date, Moment};
 use islet_core::release::Version;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -19,6 +23,8 @@ pub const ISLAND_WINDOW: PCWSTR = w!("RustedIslet");
 pub const WM_SETTINGS: u32 = WM_APP + 100;
 /// To the island: there's a newer version, packed as one number.
 pub const WM_UPDATE: u32 = WM_APP + 101;
+/// To the island: add what was just listened to to the files, which (1) were changed.
+pub const WM_SAVE: u32 = WM_APP + 102;
 
 /// Another file in the running program's own folder.
 pub fn beside(name: &str) -> Option<PathBuf> {
@@ -45,6 +51,10 @@ pub fn tell_settings_changed() {
     tell(WM_SETTINGS, 0);
 }
 
+pub fn tell_save(changed: bool) {
+    tell(WM_SAVE, changed.into());
+}
+
 pub fn tell_update(version: Version) {
     tell(WM_UPDATE, version.pack());
 }
@@ -54,6 +64,14 @@ fn tell(message: u32, what: usize) {
         // SAFETY: only posts a message; if the window just closed, nothing happens.
         let _ = unsafe { PostMessageW(Some(island), message, WPARAM(what), LPARAM(0)) };
     }
+}
+
+pub fn local_now() -> Moment {
+    // SAFETY: takes nothing and only reads the clock.
+    let t = unsafe { GetLocalTime() };
+    let date = Date::new(t.wYear.into(), t.wMonth.into(), t.wDay.into()).expect("Windows knows what day it is");
+    let second = f64::from(u32::from(t.wHour) * 3600 + u32::from(t.wMinute) * 60 + u32::from(t.wSecond.min(59)));
+    Moment { date, second: second + f64::from(t.wMilliseconds) / 1000.0 }
 }
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");

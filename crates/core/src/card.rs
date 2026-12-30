@@ -1,5 +1,7 @@
 //! Where things are on the open cards, in units from their top left corner.
 
+use crate::shelf::Part;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
     Shuffle,
@@ -12,6 +14,8 @@ pub enum Control {
     /// A line of the lyrics.
     Line(usize),
     Timer(TimerButton),
+    /// Something on the shelf, or the button that opens it.
+    Shelf(Part),
     /// The whole notice.
     Notice,
 }
@@ -54,6 +58,9 @@ pub const COUNTING: [(TimerButton, f64, f64); 4] = [
 ];
 /// The middle and size of the button that opens the timer, on the clock's card and the music's.
 pub const TIMER_BUTTONS: [(f64, f64, f64); 2] = [(362.0, 61.0, 32.0), (362.0, BUTTONS_Y, 28.0)];
+
+/// The same for the shelf's.
+pub const SHELF_BUTTONS: [(f64, f64, f64); 2] = [(362.0, 25.0, 32.0), (38.0, BUTTONS_Y, 28.0)];
 
 /// The timer's button there, with `y` from the top of its room.
 pub fn timer_at(x: f64, y: f64, row: &[(TimerButton, f64, f64)]) -> Option<Control> {

@@ -2,49 +2,66 @@
 //! happens. Steps and rules are in docs/ISLET-RUST.md.
 //!
 //! `rustedislet --demo 20` opens and closes by itself for 20 seconds, then prints how smooth it was.
-//! It opens the music card if there is a song.
+//! It opens the music card if there is a song. `--demo 20 drag` carries it around instead.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod alarm;
+mod copied;
 mod draw;
+mod keep;
 mod net;
+mod place;
+mod shelf;
 mod tray;
 mod watch;
 
 use alarm::Alarm;
 use draw::canvas::Canvas;
-use draw::surfaces::{Level, NowPlaying, Scene, Shown, TimerView, timer_buttons};
+use draw::surfaces::{Level, NowPlaying, Outside, Scene, Shown, TimerView, View, stretched, timer_buttons};
 use draw::{canvas, surfaces};
 use islet_core::alerts::{Battery, Change as News, LastNews, Warnings};
 use islet_core::bars::{BARS, follow};
-use islet_core::card::{Control, LYRICS, TIMER_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
+use islet_core::card::{Control, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
+use islet_core::clips::Clip;
 use islet_core::clock::{Clock, Now};
+use islet_core::dock::{Place, Span};
 use islet_core::files;
-use islet_core::lyrics::{Line, Wanted, clean};
+use islet_core::lyrics::{Line, Wanted, clean, is_clip, plain, shift};
 use islet_core::motion::Motion;
+use islet_core::pages::CLIPBOARD;
 use islet_core::playback::SECOND;
 use islet_core::release::Version;
 use islet_core::settings::{Change, Profile, Rule, Settings};
+use islet_core::shelf::Part;
 use islet_core::stage::{LEAD, Stage, Style};
 use islet_core::state::{Inputs, Music, Surface, TimerShows, choose};
 use islet_core::timer::{Timer, whole_seconds};
-use net::{Answer, Finder};
-use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
+use islet_core::weather::Weather;
+use islet_core::history::Today;
+use islet_core::listening::Unsaved;
+use keep::Keeper;
+use net::{Answer, Finder, Found, Question};
+use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_SAVE, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use shelf::Parked;
 use tray::Tray;
+use watch::files::Dropped;
 use watch::front::Front;
-use watch::media::{Order, Song};
-use watch::notices::{A_MOMENT, Notice, Notices, Wanted as WantedNotices, hide_popup, quiet};
+use watch::media::{Cover, Order, Song, Square};
+use watch::notices::{A_MOMENT, Notice, Notices, Opens, Wanted as WantedNotices, hide_popup, quiet};
 use watch::sound::Ears;
+use watch::taskbar::Taskbar;
 use watch::volume::{Speakers, TAKE_KEYS};
 use watch::{devices, media, volume};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
@@ -107,6 +124,12 @@ const WM_MENU: u32 = WM_APP + 8;
 const WM_TASKBAR: u32 = WM_APP + 9;
 /// One of Windows' own pop-ups or menus appeared (1), or went.
 const WM_POPUP: u32 = WM_APP + 10;
+/// The taskbar moved.
+const WM_STRIP: u32 = WM_APP + 11;
+/// The pointer isn't the island's any more.
+const WM_LET_GO: u32 = WM_APP + 12;
+/// Something was copied.
+const WM_COPIED: u32 = WM_APP + 13;
 const MK_LBUTTON: usize = 1;
 
 /// The island's window, for `post`.
@@ -128,6 +151,21 @@ enum Heard {
     NothingTaken,
     Device(String, News),
     Batteries(Vec<Battery>),
+    /// Where the taskbar's buttons are. `None` if they can't be seen now.
+    Buttons(Option<Vec<Span>>),
+    /// What was listened to is in the files: the day so far, and which songs have no cover. Or it couldn't be.
+    Saved(std::result::Result<(Today, Vec<String>), Unsaved>),
+    /// A song's cover is now in that file.
+    CoverKept(String, String),
+    /// Something that the shelf can take is over the island, or left it again.
+    DraggedOver(bool),
+    /// And was let go there. `None` if it couldn't be read.
+    Dropped(Option<Dropped>),
+    /// A file's small picture, for the shelf.
+    Thumbnail(PathBuf, Square),
+    Screenshot(PathBuf, Square),
+    /// What was copied, for the shelf.
+    Clips(Vec<Clip>),
 }
 
 struct App {
@@ -137,6 +175,31 @@ struct App {
     canvas: Canvas,
     screen: Screen,
     motion: Motion,
+    place: Place,
+    /// Where it was last drawn: left, top, width and height in pixels.
+    shown: (f64, f64, f64, f64),
+    taskbar: Taskbar,
+    /// Where its middle belongs in the taskbar, while it's in there, and whether that's a light one.
+    docked: Option<f64>,
+    /// The same, also while a card is open above it.
+    docked_at: Option<f64>,
+    on_light: bool,
+    /// When to see whether the taskbar moved.
+    strip_at: Option<Instant>,
+    /// Opened from the taskbar, and the pointer hasn't come to the card yet.
+    wait_for_pointer: bool,
+    /// When a press becomes a hold, and where it was.
+    held_at: Option<(Instant, (f64, f64))>,
+    /// The demo's own pointer.
+    pretend: Option<(f64, f64)>,
+    weather: Option<Weather>,
+    outside: Option<Outside>,
+    view: Option<View>,
+    /// Tells answers for this town from late ones for another.
+    weather_id: u64,
+    weather_at: Option<Instant>,
+    /// When the view of it moves on.
+    view_at: Option<Instant>,
     clock: Clock,
     /// Whether the window is on the screen at all.
     visible: bool,
@@ -201,6 +264,14 @@ struct App {
     batteries_at: Option<Instant>,
     warnings: Warnings,
     last_news: LastNews,
+    keeper: Keeper,
+    /// When to read what was just copied.
+    copied_at: Option<Instant>,
+    parked: Parked,
+    /// What was right-clicked.
+    menu_on: Option<Control>,
+    /// Whether what's listened to and copied is kept. The demo doesn't.
+    keeps: bool,
     /// Whether the keyboard and Bluetooth are being watched. Once they are, that stays.
     watches_keys: bool,
     watches_devices: bool,
@@ -221,6 +292,10 @@ struct Search {
     /// The song's title and artist, and how long it was when last looked up.
     song: (Vec<u16>, Vec<u16>),
     duration: i64,
+    /// Its own cover, for a player that gives none or only a video's picture.
+    cover: Option<Arc<Cover>>,
+    /// How many seconds later the owner moved its lyrics.
+    nudge: f64,
     /// When to ask, and how often it failed.
     at: Option<Instant>,
     failed: u32,
@@ -229,6 +304,7 @@ struct Search {
 /// The main screen, in pixels.
 struct Screen {
     width: f64,
+    height: f64,
     /// Where the taskbar starts, or the screen ends.
     bottom: f64,
 }
@@ -245,7 +321,7 @@ impl Screen {
                 Some((&raw mut free).cast()),
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
-            Self { width: width.into(), bottom: if read.is_ok() { free.bottom } else { height }.into() }
+            Self { width: width.into(), height: height.into(), bottom: if read.is_ok() { free.bottom } else { height }.into() }
         }
     }
 }
@@ -254,6 +330,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo"))
         .then(|| Duration::from_secs(args.next().and_then(|s| s.parse().ok()).unwrap_or(20)));
+    let drags = args.next().as_deref() == Some("drag");
     // SAFETY: takes a name; the lock is held until the program ends. The demo may run beside it.
     unsafe {
         let _lock = CreateMutexW(None, false, ISLAND_WINDOW);
@@ -265,7 +342,8 @@ fn main() -> Result<()> {
     // SAFETY: plain Win32 calls on this thread; `class` outlives RegisterClassW, which copies it.
     let window = unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Also readies COM, as dragging files needs both.
+        OleInitialize(None)?;
         let instance = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
@@ -322,6 +400,22 @@ fn main() -> Result<()> {
         canvas,
         screen: Screen::read(),
         motion: Motion::new(settings.idle, profile.quick),
+        place: Place::default(),
+        shown: Default::default(),
+        taskbar: Taskbar::default(),
+        docked: None,
+        docked_at: None,
+        on_light: false,
+        strip_at: None,
+        wait_for_pointer: false,
+        held_at: None,
+        pretend: drags.then_some((0.0, 0.0)),
+        weather: None,
+        outside: None,
+        view: None,
+        weather_id: 0,
+        weather_at: None,
+        view_at: None,
         clock: Clock::default(),
         visible: false,
         inside: false,
@@ -371,6 +465,11 @@ fn main() -> Result<()> {
         batteries_at: None,
         warnings: Warnings::default(),
         last_news: LastNews::default(),
+        keeper: Keeper::default(),
+        copied_at: None,
+        parked: Parked::new(watches),
+        menu_on: None,
+        keeps: watches,
         watches_keys: false,
         watches_devices: false,
         update_at: (watches && islet_shared::installed()).then(|| Instant::now() + UPDATES_AFTER),
@@ -381,8 +480,14 @@ fn main() -> Result<()> {
         profile,
     };
     if watches {
+        watch::files::take_drops(window, app.hears.clone());
         app.watch();
+        copied::watch(window);
+        app.tidy_clips();
     }
+    app.save_listening();
+    app.follow_taskbar();
+    app.new_town();
     // Sets who gets the volume keys until a full-screen app comes.
     app.hide_or_return();
     if let Some(saved) = files::timer().filter(|_| watches) {
@@ -404,6 +509,7 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
                 post(WM_FRONT, 1, 0);
             }
             WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => post(WM_REFIT, 0, 0),
+            WM_CAPTURECHANGED => post(WM_LET_GO, 0, 0),
             WM_POWERBROADCAST if w.0 == PBT_POWERSETTINGCHANGE as usize => {
                 let setting = &*(l.0 as *const POWERBROADCAST_SETTING);
                 if setting.PowerSetting == GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS {
@@ -414,6 +520,7 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             }
             WM_TRAY if [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(l.0 as u32)) => post(WM_MENU, 0, 0),
             _ if message == TASKBAR_CREATED.load(Ordering::Relaxed) => post(WM_TASKBAR, 0, 0),
+            WM_CLIPBOARDUPDATE => post(WM_COPIED, 0, 0),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(window, message, w, l),
         }
@@ -450,6 +557,7 @@ impl App {
             while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if message.message == WM_QUIT {
                     self.cover_popup(false);
+                    self.save_last();
                     return Ok(());
                 }
                 self.on_posted(&message, demo.is_some());
@@ -457,8 +565,17 @@ impl App {
             while let Ok(song) = self.news.try_recv() {
                 self.hear_news(song);
             }
-            while let Ok((id, lyrics)) = self.answers.try_recv() {
-                self.hear_lyrics(id, lyrics);
+            while let Ok((id, found)) = self.answers.try_recv() {
+                match found {
+                    Found::Weather(weather) if id == self.weather_id => self.hear_weather(weather),
+                    Found::Weather(_) => {}
+                    _ if id != self.search.id => {}
+                    Found::Lyrics(lyrics) => self.hear_lyrics(lyrics),
+                    Found::Cover(cover) => {
+                        self.search.cover = Some(cover.into());
+                        self.use_found_cover();
+                    }
+                }
             }
             while let Ok(heard) = self.heard.try_recv() {
                 self.hear(heard);
@@ -471,7 +588,11 @@ impl App {
             if self.on_minutes() {
                 self.choose_minutes(steps as i32);
             }
-            let turned = if self.on_minutes() { 0.0 } else { steps };
+            let on_shelf = self.motion.shape == Surface::Shelf;
+            if on_shelf && steps != 0.0 {
+                self.scroll_shelf(-72.0 * f64::from(steps));
+            }
+            let turned = if self.on_minutes() || on_shelf { 0.0 } else { steps };
             if turned != 0.0 && self.settings.scroll_volume {
                 self.turn_volume(turned);
             }
@@ -481,7 +602,11 @@ impl App {
                     demo_report.print();
                     return Ok(());
                 }
-                self.point(elapsed.as_secs() % 2 == 1);
+                if self.pretend.is_some() {
+                    self.demo_drag(elapsed.as_secs_f64());
+                } else {
+                    self.point(elapsed.as_secs() % 2 == 1);
+                }
             }
             if self.hover_change.is_some_and(|at| now >= at) {
                 self.hover_change = None;
@@ -490,6 +615,11 @@ impl App {
                 self.reshape();
                 self.next_notice();
             }
+            if self.held_at.is_some_and(|held| now >= held.0) {
+                self.pick_up();
+            }
+            self.strip_checks(now);
+            self.check_weather(now);
             if self.rests_at.is_some_and(|at| now >= at) {
                 self.rests_at = None;
                 self.music = Music::Resting;
@@ -540,13 +670,22 @@ impl App {
             if self.front.next.is_some_and(|at| now >= at) && self.front.look(now) {
                 self.hide_or_return();
             }
+            if self.keeper.count_at.is_some_and(|at| now >= at) {
+                self.count(now);
+            }
+            if self.keeper.save_at.is_some_and(|at| now >= at) {
+                self.save_listening();
+            }
+            if self.copied_at.is_some_and(|at| now >= at) {
+                self.keep_copied();
+            }
             if self.search.at.is_some_and(|at| now >= at) {
                 self.search.at = None;
-                self.ask_for_lyrics();
+                self.look_up();
             }
             // SAFETY: takes nothing and only reads the clock.
             let time = unsafe { GetLocalTime() };
-            self.dirty |= self.clock.update(Now {
+            let new_minute = self.clock.update(Now {
                 month: time.wMonth,
                 day: time.wDay,
                 weekday: time.wDayOfWeek,
@@ -554,33 +693,48 @@ impl App {
                 minute: time.wMinute,
                 hours24: self.settings.hours24,
             });
+            if new_minute {
+                self.dirty = true;
+                if time.wMinute == 0 {
+                    self.tidy_clips();
+                }
+                if time.wMinute % 5 == 0 {
+                    self.tidy_shelf();
+                }
+                self.tell_evening();
+            }
 
             if std::mem::take(&mut self.menu_wanted) {
                 // Nothing moves while a menu is open, so don't leave the island half open behind it.
                 self.motion.finish();
                 self.level.finish();
+                self.place.finish();
                 self.show(false);
                 self.menu()?;
                 continue;
             }
 
             let gap = last_frame.map_or(1.0 / 60.0, |at| (now - at).as_secs_f64()).min(0.05);
-            let moving = self.motion.moving() || self.level.moving();
+            self.carry();
+            let moving = self.motion.moving() || self.level.moving() || self.place.moving() || !self.parked.scroll.settled();
             if moving {
+                self.place.step(gap);
                 self.motion.step(gap);
                 self.level.step(gap);
+                self.parked.scroll.step(gap);
             }
             let lively = self.move_bars(gap);
             let singing = self.sing(gap);
             self.dirty |= singing | self.second_passed();
             self.dirty |= ringing;
             let lively = lively || singing || ringing;
-            if moving || lively || self.dirty {
+            let rides = self.rides();
+            if (moving || lively || self.dirty) && !rides {
                 let only_bars = !moving && !self.dirty;
                 self.dirty = false;
                 self.show(only_bars);
             }
-            if moving || lively {
+            if (moving || lively) && !rides {
                 if demo.is_some() {
                     demo_report.add(last_frame.map(|at| now - at), now.elapsed());
                 }
@@ -591,6 +745,7 @@ impl App {
                 (0..frames).for_each(|_| wait_for_frame());
                 continue;
             }
+            self.empty_shelf();
             last_frame = None;
 
             let next_minute = 60_000 - u32::from(time.wSecond) * 1000 - u32::from(time.wMilliseconds).min(999);
@@ -608,6 +763,15 @@ impl App {
                 self.batteries_at,
                 self.update_at,
                 self.install_at,
+                self.held_at.map(|held| held.0),
+                self.strip_at,
+                self.taskbar.read_at,
+                self.taskbar.slides_until,
+                self.weather_at,
+                self.view_at,
+                self.keeper.count_at,
+                self.keeper.save_at,
+                self.copied_at,
             ];
             let next_second = self.timer.next(ticks_now()).map_or(u32::MAX, |left| (left / 10_000) as u32 + 1);
             let next_minute = next_minute.min(next_second);
@@ -615,8 +779,12 @@ impl App {
             // The card's time and lyrics go on even when its bars stand still.
             let plays = self.playing.as_ref().is_some_and(|p| p.song.timeline.playing);
             let wait = if plays && self.motion.shape == Surface::MusicCard { wait.min(200) } else { wait };
-            // SAFETY: no handles; wakes for any message or when the time is up.
-            unsafe { MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            let folder = self.parked.screenshots.as_ref().map(|s| [s.changed]);
+            // SAFETY: the handle is live; wakes for it, for any message or when the time is up.
+            let woken = unsafe { MsgWaitForMultipleObjectsEx(folder.as_ref().map(|f| &f[..]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            if folder.is_some() && woken == WAIT_OBJECT_0 {
+                self.new_screenshots();
+            }
         }
     }
 
@@ -633,12 +801,17 @@ impl App {
             WM_LBUTTONUP => self.release(message.lParam),
             WM_MOUSELEAVE if !demo => {
                 self.tracking = false;
+                self.held_at = None;
                 self.point(false);
                 self.set_hot(None);
             }
-            WM_RBUTTONUP => self.menu_wanted = true,
+            WM_LET_GO if !demo => self.let_go(),
+            WM_STRIP => self.strip_moved(),
+            WM_RBUTTONUP => (self.menu_wanted, self.menu_on) = (true, self.control_under(message.lParam)),
             WM_REFIT => self.refit(),
             // Its high half is how far the wheel turned, in 120ths of a step.
+            // Sideways, right is further.
+            WM_MOUSEHWHEEL if self.motion.shape == Surface::Shelf => self.turned -= f32::from((message.wParam.0 >> 16) as i16) / 120.0,
             WM_MOUSEWHEEL => self.turned += f32::from((message.wParam.0 >> 16) as i16) / 120.0,
             WM_VOLUME => {
                 let (level, muted) = (f32::from_bits(message.wParam.0 as u32), message.lParam.0 != 0);
@@ -669,7 +842,12 @@ impl App {
                     self.show_level(LEVEL_SHOWS);
                 }
             }
-            WM_FRONT => self.front.stir(message.wParam.0 == 1),
+            WM_FRONT => {
+                self.front.stir(message.wParam.0 == 1);
+                if message.wParam.0 == 1 {
+                    self.front_changed();
+                }
+            }
             WM_MENU => self.menu_wanted = true,
             WM_POPUP if message.wParam.0 == 0 => self.cover_popup(false),
             WM_POPUP => {
@@ -679,8 +857,12 @@ impl App {
                 }
             }
             WM_SETTINGS if !demo => self.apply(files::settings()),
+            WM_COPIED => self.something_copied(),
+            WM_SAVE => self.history_wanted(message.wParam.0 == 1),
             WM_UPDATE => self.hear_update(Version::unpack(message.wParam.0)),
             WM_TASKBAR => {
+                self.follow_taskbar();
+                self.reshape();
                 if let Some(tray) = &self.tray {
                     tray.add();
                 }
@@ -704,6 +886,7 @@ impl App {
         }
         self.look_at = s.show_notices.then_some(now);
         self.batteries_at = s.batteries.then(|| self.batteries_at.unwrap_or(now));
+        self.watch_shelf();
     }
 
     /// The settings changed while the island runs.
@@ -712,13 +895,19 @@ impl App {
         self.profile = self.settings.performance.profile();
         self.motion.quick = self.profile.quick;
         let style = lyrics_style(&self.settings);
-        if style != self.stage.style {
+        if style != self.stage.style || self.settings.find_covers != before.find_covers {
             self.stage = Stage::new(style);
             (self.lyrics, self.search) = (None, Search { id: self.search.id + 1, ..Default::default() });
             self.follow_song();
         }
         if self.settings.size != before.size || style != lyrics_style(&before) {
             self.refit();
+        }
+        if self.settings.edge != before.edge && !self.place.held {
+            self.follow_taskbar();
+        }
+        if self.settings.town != before.town || self.settings.fahrenheit != before.fahrenheit {
+            self.new_town();
         }
         if self.settings.allowed != before.allowed {
             let _ = self.orders.send(Order::Allow(self.settings.allowed));
@@ -764,11 +953,16 @@ impl App {
     fn refit(&mut self) {
         // If this fails, the old picture still fits well enough to keep.
         if let Ok(canvas) = new_canvas(self.window, &self.settings) {
+            if canvas.scale != self.canvas.scale && self.search.cover.take().is_some() {
+                // Another size of it, once the player's own is back.
+                self.search.at = Some(Instant::now() + Duration::from_millis(500));
+            }
             self.canvas = canvas;
             let _ = self.orders.send(Order::Scale(self.canvas.scale));
         }
         self.screen = Screen::read();
-        self.dirty = true;
+        self.taskbar.look();
+        self.reshape();
     }
 
     /// Asks Windows to say when the pointer leaves, which it does once.
@@ -789,8 +983,9 @@ impl App {
             return;
         }
         self.inside = inside;
-        let wait = if inside { self.profile.open_after } else { self.profile.close_after };
-        self.hover_change = (self.hovering != inside).then(|| Instant::now() + wait);
+        self.dirty |= self.docked.is_some();
+        let wait = self.hover_wait(inside).filter(|_| self.hovering != inside && !self.place.held);
+        self.hover_change = wait.map(|wait| Instant::now() + wait);
     }
 
     /// Whether Windows is set to show animations.
@@ -810,8 +1005,10 @@ impl App {
 
     fn reshape(&mut self) {
         self.make_room();
+        let shelf = self.shelf_shows();
         let shape = choose(Inputs {
             hidden_for_app: self.hidden_for_app,
+            shelf,
             hovering: self.hovering,
             level_showing: self.level_until.is_some(),
             notice_showing: self.notice_until.is_some(),
@@ -824,12 +1021,14 @@ impl App {
             idle_look: self.settings.idle,
             music_look: self.settings.music,
         });
+        let shape = self.dock(shape);
         self.motion.change(shape, Self::animates());
+        self.settle();
     }
 
     /// Something kept the card from opening, but the pointer is still there.
     fn hover_again(&mut self, now: Instant) {
-        if self.inside && !self.hovering {
+        if self.inside && !self.hovering && self.docked.is_none() && !self.place.held {
             self.hover_change = Some(now + self.profile.open_after);
         }
     }
@@ -853,6 +1052,14 @@ impl App {
                 }
                 self.show_device(&name, news);
             }
+            Heard::Buttons(buttons) => self.hear_buttons(buttons),
+            Heard::Saved(saved) => self.hear_saved(saved),
+            Heard::CoverKept(song, name) => self.cover_kept(song, name),
+            Heard::DraggedOver(over) => self.dragged_over(over),
+            Heard::Dropped(what) => self.hear_dropped(what),
+            Heard::Thumbnail(file, picture) => self.hear_thumbnail(file, picture),
+            Heard::Screenshot(file, picture) => self.hear_screenshot(file, picture),
+            Heard::Clips(all) => self.hear_clips(all),
             Heard::Batteries(batteries) => {
                 for battery in &batteries {
                     if self.warnings.due(battery) {
@@ -991,10 +1198,10 @@ impl App {
         self.motion.make_room(room, timer, Self::animates());
     }
 
-    /// Looks for lyrics when the song changed, or turned out to be longer or shorter: a browser may
+    /// Looks for lyrics and a cover when the song changed, or turned out to be longer or shorter: a browser may
     /// play an advert under the song's name first.
     fn follow_song(&mut self) {
-        if self.stage.style == Style::None {
+        if self.stage.style == Style::None && !self.settings.find_covers {
             return;
         }
         let Some(song) = self.playing.as_ref().map(|p| &p.song).filter(|_| self.music != Music::None) else {
@@ -1004,6 +1211,7 @@ impl App {
         let (known, duration) = (&self.search.song, song.timeline.duration);
         let another = known.0 != song.title || known.1 != song.artist;
         if !another && (duration - self.search.duration).abs() <= 2 * SECOND {
+            self.use_found_cover();
             return;
         }
         if another {
@@ -1016,29 +1224,47 @@ impl App {
             id: self.search.id + 1,
             song: (song.title.clone(), song.artist.clone()),
             duration,
+            cover: self.search.cover.take().filter(|_| !another),
             at: Some(Instant::now() + wait),
-            failed: 0,
+            ..Default::default()
         };
+        self.use_found_cover();
     }
 
-    fn ask_for_lyrics(&mut self) {
+    /// Shows the song's own cover, unless its player gave a proper one.
+    fn use_found_cover(&mut self) {
+        let (Some(playing), Some(found)) = (&mut self.playing, &self.search.cover) else { return };
+        if playing.song.cover.as_ref().is_none_or(|c| !c.square) {
+            let song = Song { cover: Some(found.clone()), ..playing.song.clone() };
+            playing.update(song);
+            self.dirty = true;
+        }
+    }
+
+    fn look_up(&mut self) {
         let Some(playing) = &self.playing else { return };
         let song = &playing.song;
         let [title, artist] = [&song.title, &song.artist].map(|t| String::from_utf16_lossy(t));
+        let clip = song.from_browser && song.album.is_empty() && is_clip(&artist, &title);
         let (artist, title) = clean(&artist, &title, song.from_browser);
-        if !title.is_empty() {
-            let duration = (song.timeline.duration + SECOND / 2) / SECOND;
-            self.finder.ask(self.search.id, Wanted { artist, title, album: song.album.clone(), duration });
+        if title.is_empty() {
+            return;
+        }
+        let covered = self.search.cover.is_some() || song.cover.as_ref().is_some_and(|c| c.square);
+        let lyrics = self.stage.style != Style::None;
+        let cover = (self.settings.find_covers && !covered).then_some(self.canvas.scale);
+        if lyrics || cover.is_some() {
+            let song = Wanted { artist, title, album: song.album.clone(), duration: song.timeline.duration, clip };
+            self.finder.ask(Question { id: self.search.id, song, lyrics, cover });
         }
     }
 
-    fn hear_lyrics(&mut self, id: u64, lyrics: Result<Option<Vec<Line>>>) {
-        if id != self.search.id {
-            return;
-        }
+    fn hear_lyrics(&mut self, lyrics: Result<Option<Vec<Line>>>) {
         match lyrics {
             Ok(lyrics) => {
                 self.lyrics = lyrics;
+                self.search.nudge = files::nudge(&self.nudge_name());
+                shift(self.lyrics.as_deref_mut().unwrap_or_default(), in_ticks(self.search.nudge));
                 self.stage.reset();
                 self.make_room();
                 self.dirty = true;
@@ -1050,6 +1276,22 @@ impl App {
             }
             Err(_) => {}
         }
+    }
+
+    /// What this song's moved lyrics are remembered by.
+    fn nudge_name(&self) -> String {
+        let (title, artist) = &self.search.song;
+        format!("{}|{}", plain(&String::from_utf16_lossy(artist)), plain(&String::from_utf16_lossy(title)))
+    }
+
+    /// Moves this song's lyrics to this many seconds later than they were found, and remembers it.
+    fn nudge(&mut self, seconds: f64) {
+        let Some(lines) = &mut self.lyrics else { return };
+        let seconds = seconds.clamp(-30.0, 30.0);
+        shift(lines, in_ticks(seconds) - in_ticks(self.search.nudge));
+        self.search.nudge = seconds;
+        files::save_nudge(&self.nudge_name(), seconds);
+        self.dirty = true;
     }
 
     /// Moves the lyrics along, and says whether they need another frame.
@@ -1130,6 +1372,7 @@ impl App {
             (None, None) => {}
         }
         self.follow_song();
+        self.count(Instant::now());
         self.reshape();
     }
 
@@ -1176,7 +1419,7 @@ impl App {
         }
         let part = |shift: u32| f64::from((place.0 >> shift) as i16) / self.canvas.scale;
         let (w, h) = self.motion.size_of(shape);
-        let lower = if self.settings.at_bottom { self.motion.height.value - h } else { 0.0 };
+        let lower = if self.place.from_bottom { self.motion.height.value - h } else { 0.0 };
         Some((part(0) - (self.motion.width.value - w) / 2.0, part(16) - lower))
     }
 
@@ -1187,11 +1430,18 @@ impl App {
         if shape == Surface::Notice {
             return Some(Control::Notice);
         }
+        if shape == Surface::Shelf {
+            return self.shelf_under(x, y);
+        }
         let on_music = shape == Surface::MusicCard;
         let controls_y = if on_music { y - self.motion.room.value } else { y };
         let (middle, down, size) = TIMER_BUTTONS[usize::from(on_music)];
         if (x - middle).hypot(controls_y - down) <= size / 2.0 {
             return Some(Control::Timer(TimerButton::Open));
+        }
+        let (middle, down, size) = SHELF_BUTTONS[usize::from(on_music)];
+        if self.settings.shelf && (x - middle).hypot(controls_y - down) <= size / 2.0 {
+            return Some(Control::Shelf(Part::Open));
         }
         let shown = self.timer_open || self.timer != Timer::Idle;
         let row = if shown { timer_buttons(self.timer) } else { &[] };
@@ -1213,6 +1463,10 @@ impl App {
     }
 
     fn move_over(&mut self, place: LPARAM, button_down: bool) {
+        if self.drag_moves(client(place), button_down) {
+            return;
+        }
+        self.hold_moves(client(place));
         let at = self.on_card(place);
         self.set_hot(self.control_under(place));
         let Some(playing) = &mut self.playing else { return };
@@ -1229,11 +1483,16 @@ impl App {
             return self.set_timer(Timer::Idle);
         }
         self.pressed = self.control_under(place);
+        if self.press_draggable(client(place)) {
+            return;
+        }
+        self.hold(client(place));
         let Some(playing) = &mut self.playing else { return };
         if playing.song.timeline.duration > 0 {
             playing.seeking = self.pressed.and_then(place_of);
         }
         if playing.seeking.is_some() {
+            self.held_at = None;
             self.dirty = true;
             // SAFETY: this thread's own window; keeps the drag going past its edges.
             unsafe { SetCapture(self.window) };
@@ -1241,17 +1500,31 @@ impl App {
     }
 
     fn release(&mut self, place: LPARAM) {
+        if self.place.held {
+            return self.let_go();
+        }
+        // Without one, the press began elsewhere or ended an alert.
+        let clicked = self.held_at.take().is_some();
+        if clicked && self.docked.is_some() {
+            return self.open_from_taskbar();
+        }
+        self.release_draggable();
         let over = self.control_under(place);
         let pressed = self.pressed.take();
         match pressed.filter(|_| pressed == over) {
             Some(Control::Timer(button)) => return self.press_timer(button),
+            Some(Control::Shelf(part)) => return self.press_shelf(part),
             Some(Control::Notice) => {
-                let (opens, updates) = self.notice.as_ref().map_or((None, false), |n| (n.notice.opens, n.notice.updates));
-                if updates {
-                    run_settings(&["--install"]);
-                }
+                let opens = self.notice.as_ref().map_or(Opens::Nothing, |n| n.notice.opens);
                 self.end_notice();
-                return open(opens);
+                match opens {
+                    Opens::Nothing => {}
+                    Opens::This(what) => open(&HSTRING::from(what)),
+                    Opens::Shelf => self.open_shelf(true),
+                    Opens::Update => run_settings(&["--install"]),
+                    Opens::Settings(page) => run_settings(&["--page", page]),
+                }
+                return;
             }
             _ => {}
         }
@@ -1261,7 +1534,7 @@ impl App {
             _ => None,
         };
         let duration = playing.song.timeline.duration;
-        let line = line.filter(|_| duration > 0).map(|l| (l.at as f64 / duration as f64).min(1.0));
+        let line = line.filter(|_| duration > 0).map(|l| (l.at as f64 / duration as f64).clamp(0.0, 1.0));
         if let Some(to) = playing.seeking.take().or(line) {
             // SAFETY: undoes the capture above, if there is one.
             let _ = unsafe { ReleaseCapture() };
@@ -1279,6 +1552,18 @@ impl App {
         }
     }
 
+    /// Holds the island for 2.5 of every 4 seconds, and carries it around the screen.
+    fn demo_drag(&mut self, seconds: f64) {
+        let (part, turn) = (seconds % 4.0, seconds * 1.3);
+        let round = |middle: f64, reach: f64| middle * (1.0 + reach * turn.sin());
+        self.pretend = Some((round(self.screen.width / 2.0, 0.8), self.screen.height * (0.5 + 0.49 * (turn * 0.6).cos())));
+        match (part > 1.0 && part < 3.5, self.place.held) {
+            (true, false) => self.pick_up(),
+            (false, true) => self.let_go(),
+            _ => {}
+        }
+    }
+
     /// Draws the island and puts it in its place on the main screen.
     fn show(&mut self, only_bars: bool) {
         if self.motion.shape == Surface::Hidden && !self.motion.moving() {
@@ -1287,23 +1572,36 @@ impl App {
                 let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
                 // Windows may not say that the pointer left it.
                 (self.inside, self.hovering, self.tracking, self.hover_change) = (false, false, false, None);
+                (self.held_at, self.view_at) = (None, None);
                 self.set_hot(None);
             }
             return;
         }
-        let scale = self.canvas.scale;
-        let (w, h) = (self.motion.width.value * scale, self.motion.height.value * scale);
-        let margin = MARGIN * scale / self.settings.size;
+        if !self.visible {
+            self.place.finish(); // it comes back where it belongs, rather than from where it was
+        }
+        if !only_bars {
+            self.paint_view();
+        }
+        // Picked up, all of it is a little larger.
+        let own_scale = self.canvas.scale;
+        let (scale, stretch) = (own_scale * self.place.pop.value, self.place.stretch.value);
+        self.canvas.scale = scale;
+        let (w, h) = stretched(&self.motion, stretch);
+        let (w, h) = (w * scale, h * scale);
+        let margin = MARGIN * own_scale / self.settings.size;
         // Pushed in from the sides of the screen, and the card grows up from the bottom.
         let farthest = (self.screen.width - margin - w).max(margin);
-        let exact_left = (self.settings.x * self.screen.width - w / 2.0).clamp(margin, farthest);
-        let exact_top = if self.settings.at_bottom { self.screen.bottom - margin.round() - h } else { margin.round() };
+        let exact_left = (self.place.x() - w / 2.0).clamp(margin, farthest);
+        let exact_top = self.place.top(h);
+        self.shown = (exact_left, exact_top, w, h);
+        let look = self.look();
         // The window sits on whole pixels, so the rest goes inside it, or the island would wobble.
         let (left, top) = (exact_left.floor(), exact_top.floor());
         let at = (exact_left - left, exact_top - top);
         let changed = match &self.playing {
             Some(playing) if only_bars => {
-                let area = surfaces::redraw_bars(&mut self.canvas, self.motion.shape, playing, at);
+                let area = surfaces::redraw_bars(&mut self.canvas, &self.motion, look, playing, at);
                 Some(RECT {
                     left: (at.0 + area.x * scale).floor() as i32,
                     top: (at.1 + area.y * scale).floor() as i32,
@@ -1312,6 +1610,7 @@ impl App {
                 })
             }
             playing => {
+                let today = if self.motion.opacity(Surface::ClockCard) > 0.0 { self.listened_today() } else { vec![] };
                 let scene = Scene {
                     motion: &self.motion,
                     clock: &self.clock,
@@ -1323,12 +1622,20 @@ impl App {
                     lyrics: self.lyrics.as_deref().map(|lines| (lines, &self.stage)),
                     now: ticks_now(),
                     at,
-                    from_bottom: self.settings.at_bottom,
+                    from_bottom: self.place.from_bottom,
+                    look,
+                    stretch,
+                    weather: self.outside.as_ref(),
+                    today: &today,
+                    in_clock: self.settings.clock_weather,
+                    shelf: self.settings.shelf.then(|| self.parked.view(self.settings.keep_clips)),
                 };
-                surfaces::draw(&mut self.canvas, scene);
+                surfaces::draw(&mut self.canvas, scene, self.view.as_mut());
                 None
             }
         };
+
+        self.canvas.scale = own_scale;
 
         let place = POINT { x: left as i32, y: top as i32 };
         let size = SIZE {
@@ -1372,14 +1679,36 @@ impl App {
         }
     }
 
+    /// After a menu, or dragging a file off: Windows took the messages meanwhile, like that the pointer left
+    /// or the screen changed.
+    fn back_to_work(&mut self) {
+        self.refit();
+        self.tracking = false;
+        let mut pointer = POINT::default();
+        // SAFETY: `pointer` is live.
+        let over = unsafe { GetCursorPos(&mut pointer).is_ok() && WindowFromPoint(pointer) == self.window };
+        if over {
+            self.track();
+        }
+        self.point(over);
+    }
+
     fn menu(&mut self) -> Result<()> {
+        let on = self.menu_on.take();
+        if self.shelf_menu(on)? {
+            return Ok(());
+        }
         enum Choice {
             Change(Change),
             StartAtSignIn(bool),
             /// Only there to be read.
             Nothing,
             ReadBatteries,
+            /// Moves the lyrics to this many seconds later.
+            Nudge(f64),
             Settings,
+            Shelf,
+            Clipboard,
             Quit,
         }
         // Each item's number is its place here, counting from 1.
@@ -1393,7 +1722,7 @@ impl App {
         let mut pointer = POINT::default();
         // SAFETY: the menus are live until destroyed here, the inner one with the outer, and every
         // pointer outlives its call.
-        let (chosen, over) = unsafe {
+        let chosen = unsafe {
             let menu = CreatePopupMenu()?;
             let line = || AppendMenuW(menu, MF_SEPARATOR, 0, None);
             for (name, look) in [
@@ -1431,9 +1760,24 @@ impl App {
                 add(devices, "Check again", false, Choice::ReadBatteries)?;
                 AppendMenuW(menu, MF_POPUP, devices.0 as usize, w!("Devices"))?;
             }
+            if self.lyrics.is_some() {
+                let timing = CreatePopupMenu()?;
+                let now = self.search.nudge;
+                add(timing, "Half a second earlier", false, Choice::Nudge(now - 0.5))?;
+                add(timing, "Half a second later", false, Choice::Nudge(now + 0.5))?;
+                add(timing, "As they were found", now == 0.0, Choice::Nudge(0.0))?;
+                let name = if now == 0.0 { "Lyrics timing".into() } else { format!("Lyrics timing\t{now:+.1} s") };
+                AppendMenuW(menu, MF_POPUP, timing.0 as usize, &HSTRING::from(name))?;
+            }
             let starts = starts_at_sign_in();
             add(menu, "Start when you sign in", starts, Choice::StartAtSignIn(!starts))?;
             line()?;
+            if self.settings.shelf {
+                add(menu, "File shelf", false, Choice::Shelf)?;
+            }
+            if self.settings.keep_clips {
+                add(menu, "Clipboard history", false, Choice::Clipboard)?;
+            }
             add(menu, "Settings", false, Choice::Settings)?;
             add(menu, "Quit", false, Choice::Quit)?;
             // This fails while the lock screen is up, which is no reason to quit.
@@ -1442,8 +1786,7 @@ impl App {
             let _ = SetForegroundWindow(self.window);
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, pointer.x, pointer.y, None, self.window, None).0;
             let _ = DestroyMenu(menu);
-            let over = GetCursorPos(&mut pointer).is_ok() && WindowFromPoint(pointer) == self.window;
-            (chosen, over)
+            chosen
         };
         match usize::try_from(chosen - 1).ok().filter(|&i| i < choices.len()).map(|i| choices.swap_remove(i)) {
             // SAFETY: this thread made the window.
@@ -1455,35 +1798,44 @@ impl App {
                     self.apply(saved);
                 }
             }
+            Some(Choice::Nudge(seconds)) => self.nudge(seconds),
             Some(Choice::Settings) => run_settings(&[]),
+            Some(Choice::Shelf) => {
+                self.back_to_work();
+                self.open_shelf(true);
+                return Ok(());
+            }
+            Some(Choice::Clipboard) => run_settings(&["--page", CLIPBOARD]),
             Some(Choice::ReadBatteries) => devices::read_batteries(&self.hears),
             Some(Choice::Nothing) | None => {}
         }
-        // The menu took any message saying the pointer left or the screen changed.
-        self.refit();
-        self.tracking = false;
-        if over {
-            self.track();
-        }
-        self.point(over);
+        self.back_to_work();
         Ok(())
     }
 }
 
 /// Opens an app or page. If it isn't there, Windows says so or nothing happens.
-fn open(what: Option<&'static str>) {
-    if let Some(what) = what {
-        // SAFETY: the strings outlive the call.
-        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
-    }
+fn open(what: &HSTRING) {
+    // SAFETY: the strings outlive the call.
+    unsafe { ShellExecuteW(None, w!("open"), what, None, None, SW_SHOWNORMAL) };
 }
 
-/// Starts the Settings program: its window, or with `--check` or `--install` its updater alone.
+/// Starts the Settings program: its window, with `--page` at that page, or with `--check` or `--install` its updater alone.
 fn run_settings(args: &[&str]) {
     if let Some(program) = islet_shared::beside(SETTINGS) {
         // If it isn't there, nothing opens.
         let _ = std::process::Command::new(program).args(args).spawn();
     }
+}
+
+/// Where a mouse message happened, in pixels of the window.
+fn client(place: LPARAM) -> (f64, f64) {
+    let part = |shift: u32| f64::from((place.0 >> shift) as i16);
+    (part(0), part(16))
+}
+
+fn in_ticks(seconds: f64) -> i64 {
+    (seconds * SECOND as f64) as i64
 }
 
 fn place_of(control: Control) -> Option<f64> {

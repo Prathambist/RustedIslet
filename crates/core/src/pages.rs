@@ -1,10 +1,12 @@
 //! What the Settings window offers: only settings the island already follows, under Islet's names.
 
-use crate::settings::{Change, Rule, parse, rule_of};
+use crate::settings::{Change, Rule, Town, parse, rule_of, town};
 use serde_json::{Map, Value, json};
 
 pub struct Page {
     pub name: &'static str,
+    /// In Windows' own font of icons.
+    pub icon: char,
     pub about: &'static str,
     pub groups: &'static [Group],
 }
@@ -28,8 +30,14 @@ pub enum Kind {
     /// A choice for each app the file knows.
     Apps,
     AddApp,
+    /// Where the weather is looked up.
+    Town,
     StartAtSignIn,
     Update,
+    ClearListening,
+    /// What was copied, to search, copy again, pin and delete.
+    Clips,
+    ClearClips,
     /// A button that opens something.
     Open(&'static str, Place),
 }
@@ -46,6 +54,8 @@ pub enum Is {
 #[derive(Clone, Copy)]
 pub enum Place {
     Data,
+    /// Where the shelf keeps its own files.
+    Shelf,
     Page(&'static str),
 }
 
@@ -57,9 +67,15 @@ const fn choice(name: &'static str, about: &'static str, key: &'static str, of: 
     Row { name, about, kind: Kind::Choice(key, of) }
 }
 
+/// The page that shows the listening history above its groups.
+pub const LISTENING: &str = "Listening";
+/// The one the island opens for what was copied.
+pub const CLIPBOARD: &str = "Clipboard";
+
 pub const PAGES: &[Page] = &[
     Page {
         name: "Island",
+        icon: '\u{E7F4}',
         about: "How the island looks, where it sits, and what it shows when nothing's playing.",
         groups: &[
             Group {
@@ -70,6 +86,13 @@ pub const PAGES: &[Page] = &[
                         ("Small", Is::Word(&["Small"])),
                         ("Large", Is::Word(&["Large"])),
                     ]),
+                    choice("Theme", "Album tint and Glass use the cover's colour.", "Theme", &[
+                        ("Midnight", Is::Word(&["Midnight"])),
+                        ("Graphite", Is::Word(&["Graphite"])),
+                        ("Album tint", Is::Word(&["AlbumTint"])),
+                        ("Translucent", Is::Word(&["Translucent"])),
+                        ("Glass", Is::Word(&["Glass"])),
+                    ]),
                     choice("While music plays", "The island's shape when it isn't open.", "MusicLook", &[
                         ("Pill with bars", Is::Word(&["Pill", "Disc"])),
                         ("Small pill", Is::Word(&["Small", "Tiny", "Line"])),
@@ -79,9 +102,10 @@ pub const PAGES: &[Page] = &[
             Group {
                 name: "Position",
                 rows: &[
-                    choice("Place on the screen", "Bottom is just above the taskbar.", "IslandEdge", &[
+                    choice("Place on the screen", "Or hold the island for a second, then drag it.", "IslandEdge", &[
                         ("Top", Is::Word(&["Top"])),
-                        ("Bottom", Is::Word(&["Bottom", "Taskbar"])),
+                        ("Bottom", Is::Word(&["Bottom"])),
+                        ("In the taskbar", Is::Word(&["Taskbar"])),
                     ]),
                     choice("Place along the edge", "", "IslandX", &[
                         ("Middle", Is::Near(0.5)),
@@ -93,9 +117,10 @@ pub const PAGES: &[Page] = &[
             Group {
                 name: "When nothing is playing",
                 rows: &[
-                    choice("Idle look", "", "IdleMode", &[
+                    choice("Idle look", "For the weather, choose your town on the Weather page.", "IdleMode", &[
                         ("Tiny clock", Is::Word(&["Notch"])),
-                        ("Clock", Is::Word(&["Clock", "ClockWeather"])),
+                        ("Clock", Is::Word(&["Clock"])),
+                        ("Clock and weather", Is::Word(&["ClockWeather"])),
                         ("Circle", Is::Word(&["Circle"])),
                         ("Hide", Is::Word(&["Hide"])),
                     ]),
@@ -112,6 +137,7 @@ pub const PAGES: &[Page] = &[
     },
     Page {
         name: "Music",
+        icon: '\u{E8D6}',
         about: "Which players the island follows, and lyrics.",
         groups: &[
             Group {
@@ -142,7 +168,7 @@ pub const PAGES: &[Page] = &[
                     switch("Synced lyrics", "Under the song when you open the island.", "ShowLyrics", true),
                     switch(
                         "Look songs up online",
-                        "Lyrics need this. The song's artist, title, album and length are sent to Better Lyrics and LRCLIB.",
+                        "For lyrics and missing covers. The song's artist, title, album and length go to Better Lyrics and LRCLIB, and the artist and title to Apple's iTunes.",
                         "LookUpOnline",
                         true,
                     ),
@@ -157,7 +183,94 @@ pub const PAGES: &[Page] = &[
         ],
     },
     Page {
+        name: LISTENING,
+        icon: '\u{E9D2}',
+        about: "Your songs, kept for all time: what you played, who you played, and when. Videos don't count, and it's all kept on this PC.",
+        groups: &[Group {
+            name: "Summary",
+            rows: &[
+                switch(
+                    "Daily music summary",
+                    "How long you listened today, and to whom, on the idle island at 9 PM; on Sundays, the whole week.",
+                    "DailyMusicSummary",
+                    true,
+                ),
+                switch(
+                    "Look for missing covers",
+                    "Asks Apple for the pictures of songs that were played without one.",
+                    "FindStatsCovers",
+                    true,
+                ),
+                Row {
+                    name: "Listening history",
+                    about: "Kept for all time, on this PC. Clearing it keeps a copy beside it, in case.",
+                    kind: Kind::ClearListening,
+                },
+            ],
+        }],
+    },
+    Page {
+        name: CLIPBOARD,
+        icon: '\u{E77F}',
+        about: "Text you copied. Click one to copy it again. With the keyboard, Enter copies, Space pins and Delete deletes.",
+        groups: &[
+            Group { name: "", rows: &[Row { name: "Your history", about: "", kind: Kind::Clips }] },
+            Group {
+                name: "Keeping it",
+                rows: &[
+                    switch(
+                        "Keep a history of text you copy",
+                        "Saved on this PC only, encrypted for your Windows account. Passwords copied from password managers are left out.",
+                        "ClipboardHistoryEnabled",
+                        true,
+                    ),
+                    choice(
+                        "Keep copied text for",
+                        "Each entry is deleted this long after it was copied. Pinned entries stay until you delete them.",
+                        "ClipboardRetentionHours",
+                        &[
+                            ("7 days", Is::Whole(168)),
+                            ("24 hours", Is::Whole(24)),
+                            ("2 days", Is::Whole(48)),
+                            ("14 days", Is::Whole(336)),
+                            ("30 days", Is::Whole(720)),
+                        ],
+                    ),
+                    Row { name: "Clear the history", about: "Deletes every entry.", kind: Kind::ClearClips },
+                ],
+            },
+        ],
+    },
+    Page {
+        name: "File shelf",
+        icon: '\u{E8B7}',
+        about: "Park files on the island, and drag them out again where you need them.",
+        groups: &[Group {
+            name: "",
+            rows: &[
+                switch(
+                    "Keep files dropped on the island",
+                    "Drag files onto the island to park them, then drag them out into any app or folder. The shelf remembers where your files are rather than copying them.",
+                    "ShelfEnabled",
+                    true,
+                ),
+                switch(
+                    "Put new screenshots on the shelf",
+                    "Screenshots from Win+Shift+S drop out of the island; drag one straight into a chat. They leave the shelf after 24 hours; the files stay in your Screenshots folder.",
+                    "CatchScreenshots",
+                    true,
+                ),
+                Row {
+                    name: "Shelf folder",
+                    about: "Images and links dropped from a web page are saved here.",
+                    kind: Kind::Open("Open", Place::Shelf),
+                },
+            ],
+        }],
+    },
+    Page {
         name: "Notifications",
+        icon: '\u{EA8F}',
         about: "Messages that come out of the island, which apps they come from, and quiet times.",
         groups: &[
             Group {
@@ -192,6 +305,7 @@ pub const PAGES: &[Page] = &[
     },
     Page {
         name: "Sound and devices",
+        icon: '\u{E767}',
         about: "Changing the volume from the island, and what it shows about your devices.",
         groups: &[
             Group {
@@ -228,7 +342,35 @@ pub const PAGES: &[Page] = &[
         ],
     },
     Page {
+        name: "Weather",
+        icon: '\u{E706}',
+        about: "The weather on the clock, and when you open the island.",
+        groups: &[
+            Group {
+                name: "Your town",
+                rows: &[Row {
+                    name: "",
+                    about: "Open-Meteo gets the name you type here, and then the town's place, to about a kilometre.",
+                    kind: Kind::Town,
+                }],
+            },
+            Group {
+                name: "How it looks",
+                rows: &[
+                    switch(
+                        "Moving picture of the weather",
+                        "Behind the Clock and weather look, with Performance on High.",
+                        "WeatherScene",
+                        true,
+                    ),
+                    switch("Fahrenheit", "", "UseFahrenheit", false),
+                ],
+            },
+        ],
+    },
+    Page {
         name: "Full screen",
+        icon: '\u{E740}',
         about: "When the island steps aside for games, videos and slide shows.",
         groups: &[
             Group {
@@ -251,6 +393,7 @@ pub const PAGES: &[Page] = &[
     },
     Page {
         name: "General",
+        icon: '\u{E713}',
         about: "Performance, starting with Windows, and updates.",
         groups: &[
             Group {
@@ -303,6 +446,10 @@ pub struct Values(Map<String, Value>);
 impl Values {
     pub fn read(text: &str) -> Self {
         Self(parse(text).unwrap_or_default())
+    }
+
+    pub fn town(&self) -> Option<Town> {
+        town(&self.0)
     }
 
     pub fn on(&self, key: &str, usual: bool) -> bool {

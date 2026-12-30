@@ -4,7 +4,8 @@
 use islet_core::card::Control;
 use islet_core::cover;
 use islet_core::playback::Timeline;
-use islet_core::players::{Allowed, Playing, Source, Tab, identify, pick};
+use islet_core::players::{Allowed, Playing, Shows, Source, Tab, identify, pick};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
@@ -17,11 +18,12 @@ use windows::Media::Control::{
 };
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 use windows::Storage::Streams::IRandomAccessStreamReference;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, GENERIC_WRITE, HWND, LPARAM};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, PWSTR, Result};
 
@@ -29,6 +31,8 @@ use windows::core::{BOOL, HSTRING, IUnknown, Interface, PWSTR, Result};
 pub const COVERS: [f64; 2] = [24.0, 56.0];
 /// Their rounded corners.
 const CORNERS: [f64; 2] = [7.0, 13.0];
+/// How often to ask for a cover that isn't there.
+const COVER_TRIES: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Song {
@@ -37,6 +41,13 @@ pub struct Song {
     pub title: Vec<u16>,
     pub artist: Vec<u16>,
     pub album: String,
+    pub source: Source,
+    /// The player's name, which is also the artist if there's none.
+    pub player: String,
+    /// The website, if it's one that's known.
+    pub site: Option<&'static str>,
+    /// A video whose title says it's of a song.
+    pub is_song: bool,
     pub from_browser: bool,
     pub cover: Option<Arc<Cover>>,
     pub timeline: Timeline,
@@ -50,7 +61,7 @@ pub struct Cover {
     /// One for each of `COVERS`: its size in pixels, and the pixels.
     pub pictures: [(usize, Vec<u32>); 2],
     pub colour: u32,
-    square: bool,
+    pub square: bool,
 }
 
 #[cfg(test)]
@@ -66,6 +77,8 @@ pub enum Order {
     /// Other players may show now.
     Allow(Allowed),
     Press(Control),
+    /// Writes the player's own cover to that file, if it still plays that title, and then says so.
+    KeepCover { title: Vec<u16>, file: PathBuf, done: Box<dyn FnOnce() + Send> },
     /// From the players: some came or went, one plays something else, or it paused or moved.
     Players,
     Properties,
@@ -80,8 +93,20 @@ pub fn watch(scale: f64, allowed: Allowed, tell: impl Fn(Option<Song>) + Send + 
     let _ = thread::Builder::new().name("media".into()).spawn(move || {
         // SAFETY: once, first thing on this thread, which lasts as long as the program.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut watcher =
-            Watcher { orders: ours, scale, allowed, players: vec![], shown: None, properties: None, cover: None, start: 0 };
+        let mut watcher = Watcher {
+            orders: ours,
+            scale,
+            allowed,
+            players: vec![],
+            shown: None,
+            keeps_last: false,
+            properties: None,
+            cover: None,
+            cover_tries: 0,
+            start: 0,
+            site: None,
+            is_song: false,
+        };
         let mut told = None;
         // It fails if Windows' own media service isn't there yet or restarts, so try again.
         while watcher.run(&inbox, &mut told, &tell).is_err() {
@@ -100,10 +125,17 @@ struct Watcher {
     players: Vec<Player>,
     /// The player on the island, and what's known of its song.
     shown: Option<IUnknown>,
+    /// Its title is wrong for now, so what's known of its song stays.
+    keeps_last: bool,
     properties: Option<Properties>,
     cover: Option<Arc<Cover>>,
+    /// How often a missing cover is still asked for.
+    cover_tries: u32,
     /// Where its timeline starts, which is nearly always 0.
     start: i64,
+    /// The website it's from, and whether it's a video of a song.
+    site: Option<&'static str>,
+    is_song: bool,
 }
 
 impl Watcher {
@@ -141,6 +173,12 @@ impl Watcher {
             for order in std::iter::once(first).chain(inbox.try_iter()) {
                 match order {
                     Order::Press(control) => _ = self.press(control),
+                    Order::KeepCover { title, file, done } => {
+                        let properties = self.properties.as_ref().filter(|p| p.Title().is_ok_and(|t| t[..] == title[..]));
+                        if properties.is_some_and(|p| keep_cover(p, &file).is_ok_and(|kept| kept)) {
+                            done();
+                        }
+                    }
                     Order::Scale(scale) => (self.scale, properties_changed) = (scale, true),
                     Order::Allow(allowed) => {
                         self.allowed = allowed;
@@ -205,6 +243,7 @@ impl Watcher {
         let now = Instant::now();
         let mut look_again: Option<Instant> = None;
         let mut candidates = vec![];
+        let mut keeps_last = vec![];
         for player in &mut self.players {
             let playing = player.playing();
             let Some(tab) = &mut player.tab else {
@@ -212,14 +251,18 @@ impl Watcher {
                 continue;
             };
             let Ok(properties) = read(&player.session) else { continue };
-            learn(tab, now, playing, &properties, identify(&player.app).2);
-            let (shows, later) = tab.may_show(now, self.allowed);
-            if shows {
+            learn(tab, now, playing, &player.session, &properties, identify(&player.app).2);
+            let shows = tab.may_show(now, self.allowed);
+            if !matches!(shows, Shows::No(_)) {
                 candidates.push((player.id.clone(), playing));
-            } else if playing {
+            }
+            if shows == Shows::Last {
+                keeps_last.push(player.id.clone());
+            }
+            if shows != Shows::Yes && playing {
                 // Its page may come to the front, and nothing tells when that happens.
-                let soon = now + Duration::from_secs(5);
-                let later = later.map_or(soon, |at| at.min(soon));
+                let soon = now + if tab.is_new(now) { Duration::from_millis(500) } else { Duration::from_secs(5) };
+                let later = if let Shows::No(Some(at)) = shows { at.min(soon) } else { soon };
                 look_again = Some(look_again.map_or(later, |at| at.min(later)));
             }
         }
@@ -229,16 +272,32 @@ impl Watcher {
         let current = self.players.iter().find(|p| current == *p.app).map(|p| &p.id);
         let playing = |id: &IUnknown| candidates.iter().any(|c| c.0 == *id && c.1);
         let chosen = pick(&ids, playing, self.shown.as_ref(), current).cloned();
-        if chosen != self.shown {
-            self.shown = chosen;
-            properties_changed = true;
+        let another = chosen != self.shown;
+        self.shown = chosen;
+        let keeps_last = self.shown.as_ref().is_some_and(|id| keeps_last.contains(id));
+        let turned = std::mem::replace(&mut self.keeps_last, keeps_last) != keeps_last;
+        // shortcut: coming back from another player to a wrong title shows it, remember each player's song if that's ever seen.
+        if keeps_last && !another {
+            return look_again;
         }
+        let tab = self.shown_player().and_then(|p| p.tab.as_ref());
+        (self.site, self.is_song) = tab.map_or((None, false), |t| (t.site_name, t.song));
+        properties_changed |= another || turned;
         if properties_changed {
+            self.cover_tries = COVER_TRIES;
+        }
+        // A cover can come after the title without a word, or not be readable yet.
+        if properties_changed || self.cover.is_none() && self.cover_tries > 0 {
             self.properties = self.shown_player().and_then(|p| read(&p.session).ok());
             let cover = self.properties.as_ref().and_then(|p| read_cover(p, self.scale).ok().flatten());
             // The same picture again keeps its place in memory.
             if cover.as_ref() != self.cover.as_deref() {
                 self.cover = cover.map(Arc::new);
+            }
+            if self.cover.is_none() && self.shown.is_some() && self.cover_tries > 0 {
+                self.cover_tries -= 1;
+                let soon = now + Duration::from_millis(700);
+                look_again = Some(look_again.map_or(soon, |at| at.min(soon)));
             }
         }
         look_again
@@ -268,6 +327,10 @@ impl Watcher {
         let song = Song {
             process: identify(&player.app).2.to_string(),
             album: properties.AlbumTitle().unwrap_or_default().to_string_lossy().chars().take(200).collect(),
+            source: identify(&player.app).0,
+            player: identify(&player.app).1.to_string(),
+            site: self.site,
+            is_song: self.is_song,
             from_browser: player.tab.is_some(),
             title: or(properties.Title(), "Unknown track"),
             artist: or(properties.Artist(), identify(&player.app).1),
@@ -308,7 +371,7 @@ impl Watcher {
                 session.TryChangePlaybackPositionAsync(to)?
             }
             // A line is sent as the place it stands for, and the others aren't the player's.
-            Control::Line(_) | Control::Timer(_) | Control::Notice => return Ok(()),
+            Control::Line(_) | Control::Timer(_) | Control::Shelf(_) | Control::Notice => return Ok(()),
         };
         Ok(())
     }
@@ -343,30 +406,43 @@ fn read(session: &Session) -> Result<Properties> {
     session.TryGetMediaPropertiesAsync()?.join()
 }
 
-fn learn(tab: &mut Tab, now: Instant, playing: bool, properties: &Properties, process: &str) {
+fn learn(tab: &mut Tab, now: Instant, playing: bool, session: &Session, properties: &Properties, process: &str) {
     let text = |text: Result<HSTRING>| text.unwrap_or_default().to_string_lossy();
     let (title, artist, album) = (text(properties.Title()), text(properties.Artist()), text(properties.AlbumTitle()));
     let window = window_showing(process, &title);
-    let what = Playing { title: &title, artist: &artist, album: &album, window: window.as_deref() };
+    let times = session.GetTimelineProperties();
+    let ticks = times.and_then(|t| Ok(t.EndTime()?.duration - t.StartTime()?.duration)).unwrap_or(0);
+    let length = Duration::from_nanos(ticks.max(0) as u64 * 100);
+    let what = Playing { title: &title, artist: &artist, album: &album, length, window: window.as_deref() };
     tab.learn(now, playing, &what, || read_cover(properties, 1.0).ok().flatten().map(|c| c.square));
 }
 
 /// `None` if there isn't one, or it's only a browser's logo.
 fn read_cover(properties: &Properties, scale: f64) -> Result<Option<Cover>> {
-    let Some((width, height, mut pictures)) = shrink(&properties.Thumbnail()?, COVERS, scale)? else { return Ok(None) };
+    Ok(shrink(&properties.Thumbnail()?, COVERS, scale)?.and_then(|shrunk| cover_of(shrunk, scale)))
+}
+
+/// The same from a picture file's own bytes. COM must be ready on this thread.
+pub fn cover_from(file: &[u8], scale: f64) -> Option<Cover> {
+    // SAFETY: Windows copies the bytes.
+    let stream = unsafe { SHCreateMemStream(Some(file)) }?;
+    cover_of(shrink_stream(&stream, COVERS, scale).ok()??, scale)
+}
+
+fn cover_of((width, height, mut pictures): (u32, u32, [Square; 2]), scale: f64) -> Option<Cover> {
     let (size, large) = &pictures[1];
     if cover::looks_like_icon(width, height, large, *size) {
-        return Ok(None);
+        return None;
     }
     let colour = cover::colour(large, *size);
     for ((size, pixels), radius) in pictures.iter_mut().zip(CORNERS) {
         cover::round_corners(pixels, *size, radius * scale);
     }
-    Ok(Some(Cover { pictures, colour, square: cover::is_square(width, height) }))
+    Some(Cover { pictures, colour, square: cover::is_square(width, height) })
 }
 
 /// A square picture's size in pixels, and the pixels.
-type Square = (usize, Vec<u32>);
+pub type Square = (usize, Vec<u32>);
 
 /// A picture's own width and height, and the middle of it in each of the sizes, in units. Shrinks
 /// it while reading, so the full picture never stays in memory.
@@ -379,11 +455,19 @@ pub fn shrink<const N: usize>(
     if stream.Size()? > 20 << 20 {
         return Ok(None);
     }
+    // SAFETY: COM is ready on this thread, and the stream is live.
+    shrink_stream(&unsafe { CreateStreamOverRandomAccessStream(&stream) }?, sizes, scale)
+}
+
+pub fn shrink_stream<const N: usize>(
+    stream: &IStream,
+    sizes: [f64; N],
+    scale: f64,
+) -> Result<Option<(u32, u32, [Square; N])>> {
     // SAFETY: COM is ready on this thread, and every pointer outlives its call.
     unsafe {
-        let stream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
         let pictures: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let decoder = pictures.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let decoder = pictures.CreateDecoderFromStream(stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
@@ -417,6 +501,51 @@ pub fn shrink<const N: usize>(
         }
         Ok(Some((width, height, made)))
     }
+}
+
+/// Writes the player's cover for the listening page, no larger than it's ever shown there. `false`
+/// if it isn't square, or hardly more than an icon.
+fn keep_cover(properties: &Properties, file: &Path) -> Result<bool> {
+    const MOST: u32 = 192;
+    let stream = properties.Thumbnail()?.OpenReadAsync()?.join()?;
+    if stream.Size()? > 20 << 20 {
+        return Ok(false);
+    }
+    let new = file.with_extension("tmp");
+    let _ = file.parent().map(std::fs::create_dir_all);
+    // SAFETY: COM is ready on this thread, and every pointer outlives its call.
+    unsafe {
+        let pictures: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
+        let frame = pictures.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        if width.min(height) < 64 || !cover::is_square(width, height) {
+            return Ok(false);
+        }
+        let size = width.min(height).min(MOST);
+        let shrunk = pictures.CreateBitmapScaler()?;
+        shrunk.Initialize(&frame, size, size, WICBitmapInterpolationModeFant)?;
+        let colours = pictures.CreateFormatConverter()?;
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        colours.Initialize(&shrunk, &format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let out = pictures.CreateStream()?;
+        out.InitializeFromFilename(&HSTRING::from(new.as_path()), GENERIC_WRITE.0)?;
+        let encoder = pictures.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+        encoder.Initialize(&out, WICBitmapEncoderNoCache)?;
+        let mut page = None;
+        encoder.CreateNewFrame(&mut page, std::ptr::null_mut())?;
+        let page = page.ok_or(E_FAIL)?;
+        page.Initialize(None)?;
+        page.SetSize(size, size)?;
+        page.SetPixelFormat(&mut format)?;
+        page.WriteSource(&colours, std::ptr::null())?;
+        page.Commit()?;
+        encoder.Commit()?;
+    }
+    // Only now that it's whole and closed.
+    std::fs::rename(new, file)?;
+    Ok(true)
 }
 
 /// The title of that browser's window which has `title` in it, if one is open.

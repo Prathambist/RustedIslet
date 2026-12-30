@@ -2,7 +2,10 @@
 //! version, so nothing of it stays in memory. It draws without the graphics card, like the island.
 #![windows_subsystem = "windows"]
 
+mod clips;
+mod listening;
 mod look;
+mod paint;
 mod update;
 mod window;
 
@@ -23,6 +26,6 @@ fn main() {
             }
         }
         // It only fails if Windows can't make a window at all.
-        _ => _ = window::run(),
+        _ => _ = window::run(std::env::args().skip_while(|a| a != "--page").nth(1).as_deref()),
     }
 }

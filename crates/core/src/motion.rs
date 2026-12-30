@@ -85,7 +85,7 @@ impl Motion {
             return;
         }
         self.wanted = (room, timer);
-        if !self.shape.is_card() {
+        if !self.shape.is_card() || self.shape == Surface::Shelf {
             return;
         }
         let height = self.shape.size().1 + timer + if self.shape == Surface::MusicCard { room } else { 0.0 };

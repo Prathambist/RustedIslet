@@ -1,6 +1,7 @@
 //! The settings file, with the same names and values as Islet's `AppSettings.cs`. Only what the
 //! island uses is read. Changes are made to the file's own text, so the rest of it stays.
 
+use crate::dock::Edge;
 use crate::players::Allowed;
 use crate::stage::Style;
 use crate::state::Surface;
@@ -28,6 +29,8 @@ pub struct Profile {
     pub lyrics: Style,
     /// The light when the timer ends.
     pub alert: Alert,
+    /// The weather outside as a moving picture.
+    pub scenes: bool,
 }
 
 impl Performance {
@@ -41,6 +44,7 @@ impl Performance {
             full_rate: false,
             lyrics: Style::Line,
             alert: Alert::Fade,
+            scenes: false,
         };
         match self {
             Performance::Low => Profile { quick: 0.85, live_bars: false, lyrics: Style::None, alert: Alert::Flash, ..medium },
@@ -52,10 +56,29 @@ impl Performance {
                 full_rate: true,
                 lyrics: Style::Stage,
                 alert: Alert::Bloom,
+                scenes: true,
                 ..medium
             },
         }
     }
+}
+
+/// What the island is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Midnight,
+    Graphite,
+    AlbumTint,
+    Translucent,
+    Glass,
+}
+
+/// Where the weather is looked up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Town {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,12 +106,20 @@ pub struct Settings {
     pub size: f64,
     /// Where its middle is, as a share of the screen's width.
     pub x: f64,
-    pub at_bottom: bool,
+    pub edge: Edge,
+    pub theme: Theme,
     /// The shape while nothing is happening, and while music plays.
     pub idle: Surface,
     pub music: Surface,
+    /// The clock's look shows the weather in place of the date.
+    pub clock_weather: bool,
+    pub town: Option<Town>,
+    pub fahrenheit: bool,
+    pub scenes: bool,
     pub performance: Performance,
     pub show_lyrics: bool,
+    /// Looks for the song's own cover when the player gives none, or only a video's picture.
+    pub find_covers: bool,
     /// How long a paused song keeps its pill. `None`: until its player closes.
     pub rest_after: Option<Duration>,
     pub hours24: bool,
@@ -110,6 +141,16 @@ pub struct Settings {
     pub follow_quiet: bool,
     /// For each `alerts::App`.
     pub notice_from: [bool; 4],
+    /// How much was listened to today, on the clock's card, and a notice in the evening.
+    pub daily_summary: bool,
+    /// Look online for covers the listening page misses.
+    pub find_stats_covers: bool,
+    /// Keeps text that's copied, for this many hours.
+    pub keep_clips: bool,
+    pub clip_hours: u32,
+    pub shelf: bool,
+    /// New screenshots go on the shelf.
+    pub catch_screenshots: bool,
     pub batteries: bool,
     pub timer_sound: bool,
     pub check_updates: bool,
@@ -132,8 +173,18 @@ impl Settings {
                 _ => 1.0,
             },
             x: all.get("IslandX").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
-            // shortcut: "Taskbar" sits just above the taskbar until step 7 can dock in it.
-            at_bottom: matches!(word("IslandEdge"), "Bottom" | "Taskbar"),
+            edge: [Edge::Bottom, Edge::Taskbar].into_iter().find(|e| e.name() == word("IslandEdge")).unwrap_or(Edge::Top),
+            theme: match word("Theme") {
+                "Graphite" => Theme::Graphite,
+                "AlbumTint" => Theme::AlbumTint,
+                "Translucent" => Theme::Translucent,
+                "Glass" => Theme::Glass,
+                _ => Theme::Midnight,
+            },
+            clock_weather: word("IdleMode") == "ClockWeather",
+            town: town(&all),
+            fahrenheit: on("UseFahrenheit", false),
+            scenes: on("WeatherScene", true),
             idle: match word("IdleMode") {
                 "Hide" => Surface::Hidden,
                 "Clock" | "ClockWeather" => Surface::Clock,
@@ -152,6 +203,7 @@ impl Settings {
             },
             // They only come from the internet.
             show_lyrics: on("ShowLyrics", true) && on("LookUpOnline", true),
+            find_covers: on("FindVideoArt", true) && on("LookUpOnline", true),
             rest_after: Some(all.get("IdleDelaySeconds").and_then(Value::as_i64).unwrap_or(15))
                 .filter(|&s| s > 0)
                 .map(|s| Duration::from_secs(s.min(86_400) as u64)),
@@ -176,6 +228,12 @@ impl Settings {
             hide_popups: on("HideWindowsPopups", false),
             follow_quiet: on("FollowDoNotDisturb", true),
             notice_from: ["NotifyDiscord", "NotifyWhatsApp", "NotifyMessenger", "NotifyOtherApps"].map(|n| on(n, true)),
+            daily_summary: on("DailyMusicSummary", true),
+            find_stats_covers: on("FindStatsCovers", true) && on("LookUpOnline", true),
+            keep_clips: on("ClipboardHistoryEnabled", true),
+            clip_hours: all.get("ClipboardRetentionHours").and_then(Value::as_i64).unwrap_or(168).clamp(1, 87_600) as u32,
+            shelf: on("ShelfEnabled", true),
+            catch_screenshots: on("CatchScreenshots", true),
             batteries: on("ShowDeviceBattery", true),
             timer_sound: on("TimerSound", true),
             check_updates: on("AutoUpdate", true),
@@ -204,6 +262,10 @@ impl Settings {
 pub enum Change {
     Idle(Surface),
     HideInFullscreen(bool),
+    /// Where the island was let go: the edge, and how far along it.
+    Place(Edge, f64),
+    /// Or none, which turns the weather off.
+    Town(Option<Town>),
     Rule(String, Rule),
     /// Any other setting, by its name in the file.
     Set(&'static str, Value),
@@ -224,6 +286,16 @@ pub fn change(text: &str, change: Change) -> Option<String> {
         }
         Change::Set(name, value) => _ = all.insert(name.into(), value),
         Change::HideInFullscreen(hide) => _ = all.insert("HideInFullscreen".into(), hide.into()),
+        Change::Place(edge, x) => {
+            all.insert("IslandEdge".into(), edge.name().into());
+            all.insert("IslandX".into(), x.into());
+        }
+        Change::Town(town) => {
+            let at = |of: fn(&Town) -> f64| town.as_ref().map_or(Value::Null, |t| of(t).into());
+            all.insert("WeatherLatitude".into(), at(|t| t.latitude));
+            all.insert("WeatherLongitude".into(), at(|t| t.longitude));
+            all.insert("WeatherCity".into(), town.map_or(String::new(), |t| t.name).into());
+        }
         Change::Rule(process, rule) => {
             let apps = all.entry("FullscreenApps").or_insert_with(|| json!([]));
             if !apps.is_array() {
@@ -238,6 +310,12 @@ pub fn change(text: &str, change: Change) -> Option<String> {
         }
     }
     serde_json::to_string_pretty(&all).ok()
+}
+
+pub(crate) fn town(all: &Map<String, Value>) -> Option<Town> {
+    let at = |name: &str, most: f64| all.get(name)?.as_f64().filter(|v| v.abs() <= most);
+    let name = all.get("WeatherCity").and_then(Value::as_str).unwrap_or("").chars().take(100).collect();
+    Some(Town { name, latitude: at("WeatherLatitude", 90.0)?, longitude: at("WeatherLongitude", 180.0)? })
 }
 
 pub(crate) fn rule_of(app: &Value) -> Rule {
@@ -272,6 +350,8 @@ mod tests {
         assert!(shows("{}"));
         assert!(!shows(r#"{ "ShowLyrics": false }"#));
         assert!(!shows(r#"{ "LookUpOnline": false }"#));
+        let covers = |text| Settings::read(text).unwrap().find_covers;
+        assert!(covers("{}") && !covers(r#"{ "LookUpOnline": false }"#) && !covers(r#"{ "FindVideoArt": false }"#));
     }
 
     #[test]
@@ -284,7 +364,7 @@ mod tests {
     #[test]
     fn reads_islets_names_and_values() {
         let s = Settings::read(OWNERS).unwrap();
-        assert_eq!((s.size, s.x, s.at_bottom), (0.88, 0.98, true));
+        assert_eq!((s.size, s.x, s.edge), (0.88, 0.98, Edge::Bottom));
         assert_eq!((s.idle, s.music, s.performance), (Surface::TinyClock, Surface::SmallMusic, Performance::High));
         assert_eq!(s.rest_after, Some(Duration::from_secs(5)));
         assert!(!s.allowed.other_sites && s.allowed.spotify);
@@ -294,7 +374,7 @@ mod tests {
     fn missing_or_odd_values_get_islets_defaults_and_other_files_are_refused() {
         for text in ["{}", r#"{ "Size": 7, "IslandX": "left", "IdleMode": "New", "FullscreenApps": [3, {}] }"#] {
             let s = Settings::read(text).unwrap();
-            assert_eq!((s.size, s.x, s.at_bottom), (1.0, 0.5, false));
+            assert_eq!((s.size, s.x, s.edge, s.theme), (1.0, 0.5, Edge::Top, Theme::Midnight));
             assert_eq!((s.idle, s.music, s.performance), (Surface::TinyClock, Surface::Music, Performance::Medium));
             assert_eq!(s.rest_after, Some(Duration::from_secs(15)));
             assert!(s.take_volume_keys && s.scroll_player && s.allowed.other_sites);
@@ -304,6 +384,19 @@ mod tests {
         for text in ["", "[]", r#"{ "Size": "#] {
             assert!(Settings::read(text).is_none());
         }
+    }
+
+    #[test]
+    fn places_and_towns_are_kept_as_islet_does() {
+        let town = Town { name: "Pokhara".into(), latitude: 28.2, longitude: 83.98 };
+        let text = change(OWNERS, Change::Place(Edge::Taskbar, 0.25)).unwrap();
+        let text = change(&text, Change::Town(Some(town.clone()))).unwrap();
+        let s = Settings::read(&text).unwrap();
+        assert_eq!((s.edge, s.x, s.town), (Edge::Taskbar, 0.25, Some(town)));
+        let s = Settings::read(&change(&text, Change::Town(None)).unwrap()).unwrap();
+        assert_eq!(s.town, None);
+        let odd = r#"{ "WeatherCity": "x", "WeatherLatitude": 912, "WeatherLongitude": 3 }"#;
+        assert_eq!(Settings::read(odd).unwrap().town, None);
     }
 
     #[test]

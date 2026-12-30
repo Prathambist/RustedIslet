@@ -31,6 +31,8 @@ pub enum Align {
 pub struct Page<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
+    /// The columns that letters may touch.
+    pub sides: (i32, i32),
     /// Where the units start, in pixels, and how big one is.
     pub origin: (f64, f64),
     pub scale: f64,
@@ -229,7 +231,7 @@ impl Job<'_> {
     }
 
     fn letters(&mut self, x: f32, y: f32, run: *const DWRITE_GLYPH_RUN, argb: u32, fuller: bool) -> Result<()> {
-        let Page { pixels, width, origin, scale, still } = &mut self.page;
+        let Page { pixels, width, sides, origin, scale, still } = &mut self.page;
         let to_pixels = |at: f32, start: f64| f64::from(at) * *scale + start;
         let (x, y) = (to_pixels(x, origin.0), to_pixels(y, origin.1));
         let y = if *still { y.round() } else { y };
@@ -266,7 +268,7 @@ impl Job<'_> {
                 continue;
             }
             for (&coverage, x) in row.iter().zip(area.left..) {
-                let inside = coverage > 0 && y >= 0 && (0..*width as i32).contains(&x);
+                let inside = coverage > 0 && y >= 0 && (sides.0..sides.1).contains(&x);
                 if let Some(pixel) = pixels.get_mut(y.max(0) as usize * *width + x.max(0) as usize).filter(|_| inside) {
                     let coverage = if fuller { self.fuller[usize::from(coverage)] } else { coverage };
                     let shows = shows * self.sweep.as_ref().map_or(1.0, |s| s.at(x, baseline));

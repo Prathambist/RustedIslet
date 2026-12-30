@@ -41,6 +41,48 @@ fn lighter(argb: u32) -> u32 {
     channels(argb).iter().fold(0xFF, |made, c| made << 8 | (c + (255.0 - c) * 0.35) as u32)
 }
 
+/// The same hue as dark or light as asked, from 0 to 1, and neither dull nor glaring. Greys stay grey.
+pub fn tone(argb: u32, lightness: f64) -> u32 {
+    tone_between(argb, lightness, 0.4, 0.85)
+}
+
+/// The same, with how colourful it is at least and at most.
+pub fn tone_between(argb: u32, lightness: f64, dullest: f64, brightest: f64) -> u32 {
+    let rgb = channels(argb).map(|c| c / 255.0);
+    let (hue, _, _) = hsv(rgb.map(|c| c * 255.0));
+    let (most, least) = (rgb.iter().fold(0.0, |a: f64, &b| a.max(b)), rgb.iter().fold(1.0, |a: f64, &b| a.min(b)));
+    let range = 1.0 - (most + least - 1.0).abs();
+    let saturation = if range > 0.0 { (most - least) / range } else { 0.0 };
+    let saturation = if saturation < 0.08 { saturation } else { saturation.clamp(dullest, brightest) };
+    hsl(hue, saturation, lightness)
+}
+
+/// For a song, artist or album without a picture: two colours worked out from its name, and its initials,
+/// so it's never blank and always looks the same.
+pub fn stand_in(name: &str, by: &str) -> (u32, u32, String) {
+    let seed = format!("{name}|{by}").to_lowercase();
+    let hash = seed.encode_utf16().fold(2_166_136_261_u32, |h, c| (h ^ u32::from(c)).wrapping_mul(16_777_619));
+    let (hue, turn) = (f64::from(hash % 360), f64::from(30 + (hash >> 9) % 50));
+    let words = name.split([' ', '-', '_', '/', '&', '+']).filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
+    let initials: String = words.take(2).flat_map(char::to_uppercase).collect();
+    let initials = if initials.is_empty() { "\u{266A}".into() } else { initials };
+    (hsl(hue, 0.55, 0.52), hsl((hue + turn) % 360.0, 0.6, 0.3), initials)
+}
+
+fn hsl(hue: f64, saturation: f64, lightness: f64) -> u32 {
+    let reach = saturation * lightness.min(1.0 - lightness);
+    [0.0, 8.0, 4.0].iter().fold(0xFF, |made, n| {
+        let k = (n + hue / 30.0) % 12.0;
+        let c = lightness - reach * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        made << 8 | (c * 255.0).round() as u32
+    })
+}
+
+/// `share` of the way from one colour to another.
+pub fn blend(a: u32, b: u32, share: f64) -> u32 {
+    channels(a).iter().zip(channels(b)).fold(0xFF, |made, (a, b)| made << 8 | (a + (b - a) * share).round() as u32)
+}
+
 fn channels(argb: u32) -> [f64; 3] {
     [16, 8, 0].map(|shift| f64::from(argb >> shift & 0xFF))
 }
@@ -97,9 +139,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stand_in_is_the_same_for_the_same_name_and_has_its_initials() {
+        let one = stand_in("Let It Happen", "Tame Impala");
+        assert_eq!(one, stand_in("let it happen", "Tame Impala"));
+        assert_ne!(one.0, stand_in("Nights", "Frank Ocean").0);
+        let initials = ["Let It Happen", "Nights", "505", "R U Mine?", "!!!", "(I Can't) Go"].map(|n| stand_in(n, "").2);
+        assert_eq!(initials, ["LI", "N", "5", "RU", "\u{266A}", "IC"]);
+    }
+
+    #[test]
     fn the_strongest_colour_wins_without_muddying() {
         let [r, _, b] = channels(colour(&picture(|x| if x < 30 { 0xFFDC_1E28 } else { 0xFF1E_3CDC }), 50));
         assert!(r > 200.0 && b < 160.0, "{r} {b}");
+    }
+
+    #[test]
+    fn tones_keep_their_hue_and_greys_stay_grey() {
+        assert_eq!(tone(0xFFFF_0000, 0.5), 0xFFEC_1313);
+        assert_eq!(tone(0xFF80_8080, 0.2), 0xFF33_3333);
+        let [r, g, b] = channels(tone(0xFF40_80FF, 0.14));
+        assert!(r < g && g < b && b < 70.0, "{r} {g} {b}");
+        assert_eq!(blend(0xFF00_0000, 0xFFFF_8000, 0.5), 0xFF80_4000);
     }
 
     #[test]

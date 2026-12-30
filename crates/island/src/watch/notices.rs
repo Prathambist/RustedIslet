@@ -11,6 +11,7 @@ use islet_core::alerts::{App, Battery, app_of, battery_icon};
 use islet_core::cover::round_corners;
 use islet_core::playback::SECOND;
 use islet_core::release::Version;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -25,6 +26,19 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, Result, w};
+
+/// What a click on a notice does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Opens {
+    Nothing,
+    /// An app or a web page.
+    This(&'static str),
+    Shelf,
+    /// Installs the newer version it tells of.
+    Update,
+    /// A page of the Settings window.
+    Settings(&'static str),
+}
 
 /// The badge's size and rounded corners.
 pub const BADGE: (f64, f64) = (44.0, 12.0);
@@ -42,10 +56,9 @@ pub struct Notice {
     /// Shown without one.
     pub icon: u16,
     pub colour: u32,
-    /// What a click opens.
-    pub opens: Option<&'static str>,
-    /// Whether a click installs the newer version it tells of.
-    pub updates: bool,
+    pub opens: Opens,
+    /// A file it can be dragged off as.
+    pub file: Option<PathBuf>,
 }
 
 impl Notice {
@@ -57,8 +70,8 @@ impl Notice {
             picture: None,
             icon: battery_icon(battery.percent),
             colour: if battery.percent <= 10 { 0xFFFF_453A } else { 0xFFFF_9F0A },
-            opens: None,
-            updates: false,
+            opens: Opens::Nothing,
+            file: None,
         }
     }
 
@@ -70,21 +83,38 @@ impl Notice {
             picture: None,
             icon: 0xE896,
             colour: 0xFF0A_84FF,
-            opens: None,
-            updates: true,
+            opens: Opens::Update,
+            file: None,
+        }
+    }
+
+    pub fn screenshot(file: PathBuf, picture: (usize, Vec<u32>), on_shelf: bool) -> Self {
+        let (title, message) = match on_shelf {
+            true => ("On the shelf", "Drag it into a chat, or click to see the shelf"),
+            false => ("The shelf is full", "Drag it from here, or click to make room"),
+        };
+        Self {
+            app: line("Screenshot"),
+            title: line(title),
+            message: line(message),
+            picture: Some(picture),
+            icon: 0xE722,
+            colour: 0xFF0A_84FF,
+            opens: Opens::Shelf,
+            file: Some(file),
         }
     }
 
     fn new(name: &str, mut texts: Vec<String>, shows_message: bool, picture: impl FnOnce() -> Option<(usize, Vec<u32>)>) -> (App, Self) {
         let (app, from_browser) = app_of(name, &mut texts);
         let (colour, opens) = match (app, from_browser) {
-            (App::Discord, false) => (0xFF58_65F2, Some("discord://")),
-            (App::Discord, true) => (0xFF58_65F2, Some("https://discord.com/app")),
-            (App::WhatsApp, false) => (0xFF25_D366, Some("whatsapp://")),
-            (App::WhatsApp, true) => (0xFF25_D366, Some("https://web.whatsapp.com")),
-            (App::Messenger, _) => (0xFF00_84FF, Some("https://www.messenger.com")),
-            (App::Other, false) => (0xFF48_484A, Some("ms-actioncenter:")),
-            (App::Other, true) => (0xFF48_484A, None),
+            (App::Discord, false) => (0xFF58_65F2, Opens::This("discord://")),
+            (App::Discord, true) => (0xFF58_65F2, Opens::This("https://discord.com/app")),
+            (App::WhatsApp, false) => (0xFF25_D366, Opens::This("whatsapp://")),
+            (App::WhatsApp, true) => (0xFF25_D366, Opens::This("https://web.whatsapp.com")),
+            (App::Messenger, _) => (0xFF00_84FF, Opens::This("https://www.messenger.com")),
+            (App::Other, false) => (0xFF48_484A, Opens::This("ms-actioncenter:")),
+            (App::Other, true) => (0xFF48_484A, Opens::Nothing),
         };
         let name = match app {
             App::Discord => "Discord",
@@ -102,12 +132,12 @@ impl Notice {
         let title = texts.first().map_or(name, |t| t.as_str());
         // A chat in a browser would show the browser's picture.
         let picture = if app != App::Other && from_browser { None } else { picture() };
-        (app, Self { app: line(name), title: line(title), message: line(message), picture, icon: 0xE8BD, colour, opens, updates: false })
+        (app, Self { app: line(name), title: line(title), message: line(message), picture, icon: 0xE8BD, colour, opens, file: None })
     }
 }
 
 /// No longer than fits, and never more than one line.
-fn line(text: &str) -> Vec<u16> {
+pub fn line(text: &str) -> Vec<u16> {
     text.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().encode_utf16().collect()
 }
 
@@ -305,12 +335,12 @@ mod tests {
         let is = |app: &str, title: &str, message: &str, picture, opens| {
             (app.to_string(), title.to_string(), message.to_string(), picture, opens)
         };
-        assert_eq!(say("Discord", &["Asha", "one\ntwo", "three"], true), is("Discord", "Asha", "one two three", true, Some("discord://")));
+        assert_eq!(say("Discord", &["Asha", "one\ntwo", "three"], true), is("Discord", "Asha", "one two three", true, Opens::This("discord://")));
         assert_eq!(
             say("Google Chrome", &["Asha", "hi", "web.whatsapp.com"], false),
-            is("WhatsApp", "Asha", "New message", false, Some("https://web.whatsapp.com"))
+            is("WhatsApp", "Asha", "New message", false, Opens::This("https://web.whatsapp.com"))
         );
-        assert_eq!(say("", &["Update ready"], true), is("Windows", "Update ready", "New notification", true, Some("ms-actioncenter:")));
+        assert_eq!(say("", &["Update ready"], true), is("Windows", "Update ready", "New notification", true, Opens::This("ms-actioncenter:")));
         assert_eq!(say("Photos", &["x".repeat(5000).as_str()], true).1.len(), 200);
     }
 }

@@ -21,16 +21,28 @@ irm https://raw.githubusercontent.com/Prathambist/RustedIslet/main/uninstall.ps1
 ## What it does
 
 - **Music:** the song, its cover, controls, moving bars and synced lyrics.
-- **Clock:** a tiny clock, a clock with the date, or a circle.
+- **Clock:** a tiny clock, a clock with the date or the weather, or a circle.
 - **Volume and brightness:** in the island instead of Windows' own pop-up.
 - **Notifications:** they come out of the island, and wait during Do Not Disturb.
 - **Timer:** set it from the open card.
 - **Wireless devices:** connecting, disconnecting and low batteries.
+- **Place:** hold the island for a second, then drag it along the top, the bottom or into the taskbar.
+- **Weather:** on the clock, with a small moving picture of it.
+- **Listening stats:** what you played, by day, week, month or for all time, with Islet's history brought over.
+- **Clipboard history:** the texts you copied, to search and pin.
+- **File shelf:** drop files on the island and drag them off later. New screenshots land there too.
+- **Themes:** Midnight, Graphite, Album tint, Translucent and Glass.
 - **Full-screen apps:** it hides, with a rule for each app.
 
 Right-click the island, or its icon beside the clock, for Settings. They're kept in `%AppData%\RustedIslet\settings.json`, copied from Islet's the first time.
 
-To show lyrics, it sends the song's artist, title, album and length to Better Lyrics and LRCLIB. You can turn that off in Settings. An installed copy also asks GitHub for a newer version, unless you turn that off too.
+To show lyrics, it sends the song's artist, title, album and length to Better Lyrics and LRCLIB. If the player gives no album cover, it sends the artist and title to Apple's iTunes to find one. You can turn both off in Settings.
+
+If you choose a town for the weather, Open-Meteo gets the name you typed, and then the town's place to about a kilometre every 15 minutes.
+
+Your listening stats, copied texts and shelf stay on this PC. The texts are encrypted for your Windows account, and what password managers copy isn't kept. For songs played without a cover, the stats page asks Apple's iTunes for one, with the artist and title. If you use Islet too, run only one of them, as what Islet counts after the first start isn't brought over.
+
+If a music video's lyrics are early or late, right-click the island and choose Lyrics timing. It's remembered for that song. An installed copy also asks GitHub for a newer version, unless you turn that off too.
 
 ## Build and run
 
