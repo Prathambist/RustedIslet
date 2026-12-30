@@ -3,7 +3,6 @@
 A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: about 8 MB, without touching the graphics card.
 
 It's still being built. [docs/ISLET-RUST.md](docs/ISLET-RUST.md) has the plan and what's done so far.
-
 ## Install
 
 Once there's a release, this installs it for you alone, without administrator rights:
