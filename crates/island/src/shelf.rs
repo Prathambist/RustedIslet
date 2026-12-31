@@ -89,6 +89,15 @@ impl Parked {
         ShelfView { shows: self.shows(keeps), files: &self.tiles, clips: &self.cards, dragged: self.dragged, copied: self.copied }
     }
 
+    /// The screenshots on it, newest first.
+    pub fn caught(&self) -> Vec<PathBuf> {
+        self.shelf.items.iter().rev().filter(|i| i.caught.is_some()).map(|i| i.path.clone()).collect()
+    }
+
+    fn forget_caught(&mut self) {
+        self.shelf.items.retain(|i| i.caught.is_none());
+    }
+
     fn has(&self, file: &PathBuf) -> bool {
         self.shelf.items.iter().any(|i| i.path == *file)
     }
@@ -104,12 +113,16 @@ impl App {
         self.parked.shows(self.settings.keep_clips)
     }
 
+    /// Whether screenshots go on it.
+    pub fn catches(&self) -> bool {
+        self.settings.shelf && self.settings.catch_screenshots
+    }
+
     /// Follows the settings.
     pub fn watch_shelf(&mut self) {
         let on = self.settings.shelf;
         TAKES.store(on, Ordering::Relaxed);
-        let catches = on && self.settings.catch_screenshots;
-        if !catches {
+        if !self.catches() {
             self.parked.screenshots = None;
         } else if self.parked.screenshots.is_none() {
             self.parked.screenshots = Screenshots::watch().ok();
@@ -269,6 +282,7 @@ impl App {
         if on_shelf {
             self.parked.changed();
             self.show_files();
+            self.pocket_gets(true);
         }
         self.add_notice(Notice::screenshot(file, picture, on_shelf));
     }
@@ -284,6 +298,13 @@ impl App {
         } else {
             self.parked.name_tiles();
         }
+    }
+
+    /// Takes the screenshots off it. Their files stay in the Screenshots folder.
+    pub fn clear_caught(&mut self) {
+        self.parked.forget_caught();
+        self.parked.changed();
+        self.show_files();
     }
 
     /// Now and then, for screenshots that have been there for a day, and a folder that wasn't there.

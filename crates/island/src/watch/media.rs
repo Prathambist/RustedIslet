@@ -62,6 +62,8 @@ pub struct Cover {
     pub pictures: [(usize, Vec<u32>); 3],
     pub colour: u32,
     pub square: bool,
+    /// Blurred and dark, `WASH` pixels wide and high, for behind the open music card.
+    pub wash: Vec<u32>,
     /// The picture file of a cover looked up on the web, for the full screen; empty for a player's own.
     pub file: Vec<u8>,
 }
@@ -69,7 +71,8 @@ pub struct Cover {
 #[cfg(test)]
 impl Cover {
     pub fn test(pictures: [(usize, Vec<u32>); 3], colour: u32) -> Self {
-        Self { pictures, colour, square: true, file: vec![] }
+        let wash = wash(&pictures[1]);
+        Self { pictures, colour, square: true, wash, file: vec![] }
     }
 }
 
@@ -481,11 +484,18 @@ fn cover_of((width, height, mut pictures): (u32, u32, [Square; 3]), scale: f64) 
     if cover::looks_like_icon(width, height, large, *size) {
         return None;
     }
-    let colour = cover::colour(large, *size);
+    let (colour, wash) = (cover::colour(large, *size), wash(&pictures[1]));
     for ((size, pixels), radius) in pictures.iter_mut().zip(CORNERS) {
         cover::round_corners(pixels, *size, radius * scale);
     }
-    Some(Cover { pictures, colour, square: cover::is_square(width, height), file: vec![] })
+    Some(Cover { pictures, colour, square: cover::is_square(width, height), wash, file: vec![] })
+}
+
+/// Small, as it's drawn much larger and soft.
+pub const WASH: usize = 48;
+
+fn wash((size, pixels): &Square) -> Vec<u32> {
+    cover::backdrop(pixels, *size, WASH, WASH, 4).into_iter().map(|p| cover::richer(p, 1.7)).collect()
 }
 
 /// A square picture's size in pixels, and the pixels.

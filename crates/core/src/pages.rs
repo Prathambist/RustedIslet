@@ -86,7 +86,7 @@ pub const PAGES: &[Page] = &[
                         ("Default", Is::Word(&["Default"])),
                         ("Large", Is::Word(&["Large"])),
                     ]),
-                    choice("Theme", "Album tint and Glass use the cover's colour.", "Theme", 0, &[
+                    choice("Theme", "Album tint and Glass use the cover's colour. With Album tint, the open music card shows the cover itself, blurred.", "Theme", 0, &[
                         ("Midnight", Is::Word(&["Midnight"])),
                         ("Graphite", Is::Word(&["Graphite"])),
                         ("Album tint", Is::Word(&["AlbumTint"])),
@@ -363,11 +363,16 @@ pub const PAGES: &[Page] = &[
                 name: "How it looks",
                 rows: &[
                     switch(
-                        "Moving picture of the weather",
+                        "Moving picture behind the clock",
                         "Behind the open clock on days without music. With Performance on High it moves, and is behind the Clock and weather look too.",
                         "WeatherScene",
                         true,
                     ),
+                    choice("What the picture shows", "The cat and the dogs have your weather too.", "ClockPicture", 0, &[
+                        ("Weather", Is::Word(&["Weather"])),
+                        ("Cat by the fire", Is::Word(&["Cat"])),
+                        ("Dogs in a meadow", Is::Word(&["Dog"])),
+                    ]),
                     switch("Fahrenheit", "", "UseFahrenheit", false),
                 ],
             },

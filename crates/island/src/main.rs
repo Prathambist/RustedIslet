@@ -2,10 +2,12 @@
 //! happens. Steps and rules are in docs/ISLET-RUST.md.
 //!
 //! `rustedislet --demo 20` opens and closes by itself for 20 seconds, then prints how smooth it was.
-//! It opens the music card if there is a song. `--demo 20 drag` carries it around instead.
+//! It opens the music card if there is a song. `--demo 20 drag` carries it around instead,
+//! and `--demo 20 still` leaves it alone.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod alarm;
+mod backdrop;
 mod copied;
 mod draw;
 mod full;
@@ -13,11 +15,13 @@ mod keep;
 mod menu;
 mod net;
 mod place;
+mod pocket;
 mod shelf;
 mod tray;
 mod watch;
 
 use alarm::Alarm;
+use backdrop::Backdrop;
 use draw::canvas::Canvas;
 use draw::surfaces::{Behind, Level, NowPlaying, Outside, Scene, Shown, TimerView, View, stretched, timer_buttons};
 use draw::{canvas, surfaces};
@@ -27,7 +31,7 @@ use full::{Full, Kind};
 use islet_core::card::{Control, FULL_BUTTON, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
 use islet_core::clips::Clip;
 use islet_core::clock::{Clock, Now};
-use islet_core::dock::{self, Place, Span};
+use islet_core::dock::{self, Edge, Place, Span};
 use islet_core::files;
 use islet_core::lyrics::{Line, Wanted, clean, is_clip, plain, shift};
 use islet_core::motion::Motion;
@@ -36,6 +40,7 @@ use islet_core::playback::SECOND;
 use islet_core::release::Version;
 use islet_core::settings::{Change, Profile, Rule, Settings};
 use islet_core::shelf::Part;
+use islet_core::smooth::{Bar, Carrier};
 use islet_core::stage::{LEAD, Stage, Style};
 use islet_core::state::{Inputs, Music, Surface, TimerShows, choose};
 use islet_core::timer::{Timer, whole_seconds};
@@ -45,6 +50,7 @@ use islet_core::listening::Unsaved;
 use keep::Keeper;
 use menu::Row;
 use net::{Answer, Finder, Found, Question};
+use pocket::Pocket;
 use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_COLOUR, WM_PLAYER, WM_SAVE, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -58,6 +64,7 @@ use watch::files::Dropped;
 use watch::front::Front;
 use watch::media::{Cover, Order, Song, Square};
 use watch::notices::{A_MOMENT, Notice, Notices, Opens, Wanted as WantedNotices, hide_popup, quiet};
+use watch::smooth::{Smooth, WM_SMOOTH};
 use watch::sound::Ears;
 use watch::taskbar::Taskbar;
 use watch::volume::{Speakers, TAKE_KEYS};
@@ -174,6 +181,10 @@ enum Heard {
     Screenshot(PathBuf, Square),
     /// What was copied, for the shelf.
     Clips(Vec<Clip>),
+    /// A new text was kept.
+    Copied,
+    /// The last screenshots and texts. Only the pocket's own answers have it.
+    Pocket(Vec<PathBuf>, Vec<Clip>),
     /// A song's cover in full, as its title's player gave it.
     FullCover(Vec<u16>, Vec<u8>),
 }
@@ -189,6 +200,16 @@ struct App {
     /// Where it was last drawn: left, top, width and height in pixels.
     shown: (f64, f64, f64, f64),
     taskbar: Taskbar,
+    /// Someone else's taskbar, which can stand in for Windows' own, and whether it does.
+    smooth: Smooth,
+    among: bool,
+    /// Its pills when they were last seen, and whether they're out now.
+    bar: Option<Bar>,
+    bar_out: bool,
+    /// Brings the island in and out with them.
+    carrier: Carrier,
+    /// Behind the island while it's carried.
+    backdrop: Backdrop,
     /// Where its middle belongs in the taskbar, while it's in there, and whether that's a light one.
     docked: Option<f64>,
     /// The same, also while a card is open above it.
@@ -280,6 +301,7 @@ struct App {
     /// When to read what was just copied.
     copied_at: Option<Instant>,
     parked: Parked,
+    pocket: Pocket,
     /// What was right-clicked.
     menu_on: Option<Control>,
     /// Whether what's listened to and copied is kept. The demo doesn't.
@@ -345,7 +367,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo"))
         .then(|| Duration::from_secs(args.next().and_then(|s| s.parse().ok()).unwrap_or(20)));
-    let drags = args.next().as_deref() == Some("drag");
+    let how = args.next();
+    let (drags, still) = (how.as_deref() == Some("drag"), how.as_deref() == Some("still"));
     // SAFETY: takes a name; the lock is held until the program ends. The demo may run beside it.
     unsafe {
         let _lock = CreateMutexW(None, false, ISLAND_WINDOW);
@@ -418,6 +441,12 @@ fn main() -> Result<()> {
         place: Place::default(),
         shown: Default::default(),
         taskbar: Taskbar::default(),
+        smooth: Smooth::default(),
+        among: false,
+        bar: None,
+        bar_out: false,
+        carrier: Carrier::default(),
+        backdrop: Backdrop::default(),
         docked: None,
         docked_at: None,
         on_light: false,
@@ -484,6 +513,7 @@ fn main() -> Result<()> {
         keeper: Keeper::default(),
         copied_at: None,
         parked: Parked::new(watches),
+        pocket: Pocket::default(),
         menu_on: None,
         keeps: watches,
         watches_keys: false,
@@ -514,7 +544,7 @@ fn main() -> Result<()> {
             files::save_timer(None);
         }
     }
-    app.run(demo)
+    app.run(demo, still)
 }
 
 /// Messages Windows sends straight here. The rest are read in `App::run`, which owns the state.
@@ -565,7 +595,7 @@ fn lyrics_style(settings: &Settings) -> Style {
 }
 
 impl App {
-    fn run(&mut self, demo: Option<Duration>) -> Result<()> {
+    fn run(&mut self, demo: Option<Duration>, still: bool) -> Result<()> {
         let started = Instant::now();
         let mut demo_report = DemoReport::default();
         if let Some(length) = demo {
@@ -631,7 +661,7 @@ impl App {
                 }
                 if self.pretend.is_some() {
                     self.demo_drag(elapsed.as_secs_f64());
-                } else {
+                } else if !still {
                     self.point(elapsed.as_secs() % 2 == 1);
                 }
             }
@@ -736,6 +766,9 @@ impl App {
                 self.motion.finish();
                 self.level.finish();
                 self.place.finish();
+                if self.bar_out {
+                    self.carrier.rest();
+                }
                 self.show(false);
                 self.menu()?;
                 continue;
@@ -743,9 +776,11 @@ impl App {
 
             let gap = last_frame.map_or(1.0 / 60.0, |at| (now - at).as_secs_f64()).min(0.05);
             self.carry();
-            let moving = self.motion.moving() || self.level.moving() || self.place.moving() || !self.parked.scroll.settled();
+            let moving = self.motion.moving() || self.level.moving() || self.place.moving() || self.carrier.moving() || self.backdrop.moving() || !self.parked.scroll.settled();
             if moving {
                 self.place.step(gap);
+                self.carry_step(gap);
+                self.backdrop.step(gap, self.lively());
                 self.motion.step(gap);
                 self.level.step(gap);
                 self.parked.scroll.step(gap);
@@ -761,13 +796,14 @@ impl App {
                 self.dirty = false;
                 self.show(only_bars);
             }
-            if (moving || lively) && !rides {
+            let pocket_moves = self.step_pocket(now, gap);
+            if (moving || lively) && !rides || pocket_moves {
                 if demo.is_some() {
                     demo_report.add(last_frame.map(|at| now - at), now.elapsed());
                 }
                 last_frame = Some(now);
                 // Bars in the small pill look the same at half the rate.
-                let full = moving || self.profile.full_rate && self.motion.shape == Surface::MusicCard;
+                let full = moving || pocket_moves || self.profile.full_rate && self.motion.shape == Surface::MusicCard;
                 let frames = if full { 1 } else { 2 };
                 (0..frames).for_each(|_| wait_for_frame());
                 continue;
@@ -779,7 +815,10 @@ impl App {
             let until = |at: Option<Instant>| {
                 at.map_or(u32::MAX, |at| at.saturating_duration_since(now).as_millis() as u32 + 1)
             };
+            let [pocket_ends, pocket_closes] = self.pocket.next();
             let next = [
+                pocket_ends,
+                pocket_closes,
                 self.hover_change,
                 self.rests_at,
                 self.level_until,
@@ -822,6 +861,10 @@ impl App {
     }
 
     fn on_posted(&mut self, message: &MSG, demo: bool) {
+        // The pocket's windows get the same messages as the island's.
+        if self.on_pocket(message) {
+            return;
+        }
         match message.message {
             WM_MOUSEMOVE if !demo => {
                 if !self.tracking {
@@ -840,6 +883,7 @@ impl App {
             }
             WM_LET_GO if !demo => self.let_go(),
             WM_STRIP => self.strip_moved(),
+            WM_SMOOTH => self.smooth_moved(),
             WM_RBUTTONUP => (self.menu_wanted, self.menu_on) = (true, self.control_under(message.lParam)),
             WM_REFIT => self.refit(),
             // Its high half is how far the wheel turned, in 120ths of a step.
@@ -940,6 +984,9 @@ impl App {
         if self.settings.edge != before.edge && !self.place.held {
             self.follow_taskbar();
         }
+        if self.settings.pet != before.pet {
+            self.card_view = None;
+        }
         if self.settings.town != before.town || self.settings.fahrenheit != before.fahrenheit {
             self.new_town();
         }
@@ -962,6 +1009,7 @@ impl App {
             self.install_at = None;
         }
         self.watch();
+        self.pocket_follows();
         self.full.look_at = None;
         self.expect_away(Duration::ZERO);
         self.dirty = true;
@@ -1003,6 +1051,7 @@ impl App {
         }
         self.screen = Screen::read();
         self.taskbar.look();
+        self.find_smooth();
         self.reshape();
     }
 
@@ -1102,6 +1151,8 @@ impl App {
             Heard::Thumbnail(file, picture) => self.hear_thumbnail(file, picture),
             Heard::Screenshot(file, picture) => self.hear_screenshot(file, picture),
             Heard::Clips(all) => self.hear_clips(all),
+            Heard::Copied => self.pocket_gets(false),
+            Heard::Pocket(..) => {}
             Heard::FullCover(title, file) => self.hear_full_cover(&title, &file),
             Heard::Batteries(batteries) => {
                 for battery in &batteries {
@@ -1598,11 +1649,11 @@ impl App {
         }
     }
 
-    /// Holds the island for 2.5 of every 4 seconds, and carries it around the screen.
+    /// Holds the island for 2.5 of every 4 seconds, and carries it around the screen. The second time it ends at the very bottom.
     fn demo_drag(&mut self, seconds: f64) {
         let (part, turn) = (seconds % 4.0, seconds * 1.3);
         let round = |middle: f64, reach: f64| middle * (1.0 + reach * turn.sin());
-        self.pretend = Some((round(self.screen.width / 2.0, 0.8), self.screen.height * (0.5 + 0.49 * (turn * 0.6).cos())));
+        self.pretend = Some((round(self.screen.width / 2.0, 0.8), self.screen.height * (0.5 + 0.49 * (turn * 0.645).cos())));
         match (part > 1.0 && part < 3.5, self.place.held) {
             (true, false) => self.pick_up(),
             (false, true) => self.let_go(),
@@ -1631,8 +1682,8 @@ impl App {
         }
         // Picked up, all of it is a little larger.
         let own_scale = self.canvas.scale;
-        let (scale, stretch) = (own_scale * self.place.pop.value, self.place.stretch.value);
-        self.canvas.scale = scale;
+        let (grown, aside, down, opacity) = self.carried();
+        let (scale, stretch) = (self.shown_scale() * self.place.pop.value, self.place.stretch.value);
         let (w, h) = stretched(&self.motion, stretch);
         let (w, h) = (w * scale, h * scale);
         let margin = MARGIN * own_scale / self.settings.size;
@@ -1640,6 +1691,10 @@ impl App {
         let farthest = (self.screen.width - margin - w).max(margin);
         let exact_left = (self.place.x() - w / 2.0).clamp(margin, farthest);
         let exact_top = self.place.top(h);
+        // On its way with Smooth's pills, it grows and shrinks around its middle.
+        let (exact_left, exact_top) = (exact_left + aside + w * (1.0 - grown) / 2.0, exact_top + down + h * (1.0 - grown) / 2.0);
+        let (scale, w, h) = (scale * grown, w * grown, h * grown);
+        self.canvas.scale = scale;
         self.shown = (exact_left, exact_top, w, h);
         let look = self.look();
         // The window sits on whole pixels, so the rest goes inside it, or the island would wobble.
@@ -1696,7 +1751,7 @@ impl App {
         };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: (255.0 * (1.0 - self.motion.opacity(Surface::Hidden))) as u8,
+            SourceConstantAlpha: (255.0 * opacity * (1.0 - self.motion.opacity(Surface::Hidden))) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
             ..Default::default()
         };
@@ -1743,6 +1798,7 @@ impl App {
             self.track();
         }
         self.point(over);
+        self.pocket.find_pointer(Instant::now());
     }
 
     fn menu(&mut self) -> Result<()> {
@@ -1801,6 +1857,11 @@ impl App {
             row("", name, look == self.settings.idle && with_weather == weather, Choice::Change(change))
         });
         rows.push(Row::opens("\u{E121}", "When idle", looks.into()));
+        let places = [("In the taskbar", Edge::Taskbar), ("Top of the screen", Edge::Top), ("Bottom of the screen", Edge::Bottom)];
+        let places = places.map(|(name, edge)| {
+            row("", name, edge == self.settings.edge, Choice::Change(Change::Place(edge, self.settings.x)))
+        });
+        rows.push(Row::opens("\u{E707}", "Place", places.into()));
         if self.settings.batteries {
             let mut all = vec![];
             for battery in &self.batteries {

@@ -127,6 +127,13 @@ pub fn backdrop(pixels: &[u32], side: usize, width: usize, height: usize, blur: 
     image.into_iter().enumerate().map(dark).collect()
 }
 
+/// The same brightness, but that many times as colourful, as blurring makes colours dull. Greys stay grey.
+pub fn richer(argb: u32, times: f64) -> u32 {
+    let [r, g, b] = channels(argb);
+    let grey = 0.299 * r + 0.587 * g + 0.114 * b;
+    [r, g, b].iter().fold(0xFF, |made, c| made << 8 | (grey + (c - grey) * times).round().clamp(0.0, 255.0) as u32)
+}
+
 fn add(a: [f64; 3], b: [f64; 3], times: f64) -> [f64; 3] {
     std::array::from_fn(|i| a[i] + b[i] * times)
 }
@@ -208,6 +215,14 @@ mod tests {
         let [r, g, b] = channels(tone(0xFF40_80FF, 0.14));
         assert!(r < g && g < b && b < 70.0, "{r} {g} {b}");
         assert_eq!(blend(0xFF00_0000, 0xFFFF_8000, 0.5), 0xFF80_4000);
+    }
+
+    #[test]
+    fn richer_colours_move_away_from_grey() {
+        assert_eq!(richer(0xFF50_5050, 1.7), 0xFF50_5050);
+        let [r, g, b] = channels(richer(0xFF60_4040, 1.7));
+        assert!(r > 96.0 && g < 64.0 && g == b, "{r} {g} {b}");
+        assert_eq!(richer(0xFFFF_0000, 9.0), 0xFFFF_0000);
     }
 
     #[test]

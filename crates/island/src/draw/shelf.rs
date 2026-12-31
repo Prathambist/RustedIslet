@@ -31,7 +31,7 @@ pub struct ShelfView<'a> {
 
 /// How big a file's picture is in its box.
 pub const PICTURE: f64 = 46.0;
-const GREEN: u32 = 0xFF30_D158;
+pub(super) const GREEN: u32 = 0xFF30_D158;
 /// Behind buttons, and the same under the pointer.
 const BUTTON: [u32; 2] = [0x1FFF_FFFF, 0x38FF_FFFF];
 
@@ -50,7 +50,7 @@ pub fn two_lines(canvas: &mut Canvas, text: &str) -> Vec<u16> {
     shown
 }
 
-fn utf16(text: &str) -> Vec<u16> {
+pub(super) fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 

@@ -2,7 +2,7 @@
 
 use crate::draw::canvas::{Canvas, Picture, Rect, fade};
 use crate::draw::shelf::{ShelfView, shelf_button, shelf_card};
-use crate::watch::media::{COVERS, Song};
+use crate::watch::media::{COVERS, Song, WASH};
 use crate::watch::notices::{BADGE, Notice};
 use crate::draw::text::{Align, Font, ICONS, LIGHT, Light, REGULAR, SEMIBOLD};
 use islet_core::alerts::Change;
@@ -37,6 +37,8 @@ pub struct Look {
     pub docked: f64,
     pub on_light: bool,
     pub lit: bool,
+    /// That part looks like the pills of the taskbar replacement Smooth, not like Windows' own buttons.
+    pub smooth: bool,
 }
 
 /// The weather outside, ready to draw.
@@ -251,8 +253,9 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
     let shows = motion.behind();
     let card = if scene.behind.is_some() { shows * motion.behind_card() } else { 0.0 };
     let covers = |opacity: f64| opacity > 0.997;
-    if !covers(card) && !(scenic && covers(shows)) {
-        ground(canvas, look, music, (w, h));
+    let washed = washed(motion, look, music);
+    if !covers(card) && !covers(washed) && !(scenic && covers(shows)) {
+        ground(canvas, look, music, (w, h), radius);
     }
     if let Some(view) = view.filter(|_| shows > 0.003 && !covers(card)) {
         // As large as covers the shape, from its middle.
@@ -271,6 +274,10 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
             canvas.shade(all, radius, true, &dim, None, card);
         }
     }
+    if let Some(music) = music.filter(|_| washed > 0.003) {
+        wash(canvas, music, look, (w, h), (left, top), washed);
+    }
+    gloss(canvas, look, (w, h), radius);
     let inside = Rect { x: 1.0, y: 1.0, w: w - 2.0, h: h - 2.0 };
     canvas.clip(inside, radius - 1.0);
 
@@ -392,18 +399,27 @@ pub fn stretched(motion: &Motion, stretch: f64) -> (f64, f64) {
 }
 
 /// The taskbar's own buttons have these corners.
-const DOCKED_RADIUS: f64 = 7.0;
+pub const DOCKED_RADIUS: f64 = 7.0;
 
 fn radius(w: f64, h: f64, look: Look) -> f64 {
     let radius = corner_radius(w, h);
+    if look.smooth {
+        return radius;
+    }
     radius + (DOCKED_RADIUS.min(radius) - radius) * look.docked.clamp(0.0, 1.0)
 }
 
 /// The island itself, without what's on it.
-fn ground(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>, (w, h): (f64, f64)) {
-    let (all, radius) = (Rect { x: 0.0, y: 0.0, w, h }, radius(w, h, look));
+pub(super) fn ground(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>, (w, h): (f64, f64), radius: f64) {
+    let all = Rect { x: 0.0, y: 0.0, w, h };
     let docked = look.docked.clamp(0.0, 1.0);
-    if docked > 0.0 {
+    if docked > 0.0 && look.smooth {
+        // Smooth's own colours for the owner's orange accent and tint. Theirs are less solid, 52 to 60% in dark
+        // and 70 to 76% in light, but they blur what's behind, and a layered window can't.
+        // shortcut: another accent in Smooth tints its pills a little differently, read its settings if that shows.
+        let (top, bottom) = if look.on_light { (0xC2FA_F7F5, 0xD1F3_ECE7) } else { (0x9E16_1310, 0xB211_0E0B) };
+        canvas.shade(all, radius, false, &[(0.0, top), (1.0, bottom)], None, docked);
+    } else if docked > 0.0 {
         let tint = match (look.on_light, look.lit) {
             (false, false) => 0x1AFF_FFFF,
             (false, true) => 0x2CFF_FFFF,
@@ -437,6 +453,35 @@ fn ground(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>, (w, h): (
             canvas.shade(all, radius, false, &rim, Some(1.0), open);
         }
     }
+}
+
+/// How much the open music card is filled with the cover itself.
+fn washed(motion: &Motion, look: Look, music: Option<&NowPlaying>) -> f64 {
+    let has = music.and_then(|m| m.song.cover.as_ref()).is_some_and(|c| !c.wash.is_empty());
+    if has && look.theme == Theme::AlbumTint { motion.opacity(Surface::MusicCard) } else { 0.0 }
+}
+
+fn wash(canvas: &mut Canvas, music: &NowPlaying, look: Look, (w, h): (f64, f64), (left, top): (f64, f64), opacity: f64) {
+    let Some(cover) = &music.song.cover else { return };
+    // As large as covers the shape, from its middle.
+    let side = w.max(h);
+    let (x, y) = ((w - side) / 2.0, (h - side) / 2.0);
+    canvas.place(left + x * canvas.scale, top + y * canvas.scale, 1.0);
+    canvas.soft_cells(Rect { x: -x, y: -y, w, h }, radius(w, h, look), &cover.wash, WASH, side / WASH as f64, opacity);
+    canvas.place(left, top, 1.0);
+}
+
+/// What lies on Smooth's glass, whatever fills it: a glow under the pointer, and a border a pixel wide, lighter at the top.
+pub(super) fn gloss(canvas: &mut Canvas, look: Look, (w, h): (f64, f64), radius: f64) {
+    if !look.smooth || look.docked <= 0.0 {
+        return;
+    }
+    let all = Rect { x: 0.0, y: 0.0, w, h };
+    let (glow, top, bottom) = if look.on_light { (0x0B00_0000, 0xB3FF_FFFF, 0x36FF_FFFF) } else { (0x11FF_FFFF, 0x29FF_FFFF, 0x0CFF_FFFF) };
+    if look.lit {
+        canvas.shade(all, radius, false, &[(0.0, glow), (1.0, glow)], None, look.docked);
+    }
+    canvas.shade(all, radius, false, &[(0.0, top), (1.0, bottom)], Some(1.0 / canvas.scale), look.docked);
 }
 
 fn notice_content(canvas: &mut Canvas, shown: &Shown, opacity: f64) {
@@ -625,7 +670,16 @@ pub fn redraw_bars(canvas: &mut Canvas, motion: &Motion, look: Look, music: &Now
     let (w, h) = (count as f64 * (width + gap) + 2.0, width + grows + 2.0);
     let area = Rect { x: right - w + 1.0, y: middle - h / 2.0, w, h };
     canvas.wipe(area);
-    ground(canvas, look, Some(music), stretched(motion, 0.0));
+    let all = stretched(motion, 0.0);
+    let radius = radius(all.0, all.1, look);
+    let washed = washed(motion, look, Some(music));
+    if washed < 1.0 {
+        ground(canvas, look, Some(music), all, radius);
+    }
+    if washed > 0.0 {
+        wash(canvas, music, look, all, (left, top), washed);
+    }
+    gloss(canvas, look, all, radius);
     bars(canvas, music, place, 1.0);
     area
 }
@@ -1069,7 +1123,7 @@ mod tests {
                 motion.finish();
                 let (w, h) = Surface::SmallClock.size();
                 let mut canvas = Canvas::new(w, h, 2.0).unwrap();
-                let look = Look { on_light: light, docked: 1.0, theme: Theme::Midnight, lit: false };
+                let look = Look { on_light: light, docked: 1.0, theme: Theme::Midnight, lit: false, smooth: false };
                 let view = TimerView { timer, minutes: 15, alert: Alert::Bloom };
                 draw(&mut canvas, Scene { weather: outside, timer: view, look, in_clock: true, ..scene(&motion, &clock, &song("Song"), &Level::new()) }, None);
                 canvas.save(&folder.join(format!("SmallClock{name}{format}.png"))).unwrap();
@@ -1286,7 +1340,7 @@ mod tests {
         }
     }
 
-    const OPEN: Look = Look { theme: Theme::Midnight, docked: 0.0, on_light: false, lit: false };
+    const OPEN: Look = Look { theme: Theme::Midnight, docked: 0.0, on_light: false, lit: false, smooth: false };
 
     /// Saves every theme, the taskbar's looks and the weather, to look at.
     #[test]
@@ -1327,6 +1381,117 @@ mod tests {
                     assert!(solid > 60, "{name} {surface:?}: {solid}");
                 }
             }
+        }
+    }
+
+    /// Saves the open music card on the cover itself, to look at: whole, half open, and with room for lyrics.
+    #[test]
+    fn the_music_card_is_filled_with_its_cover_and_letters_stay_readable() {
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (clock, level) = (Clock::default(), Level::new());
+        let dusk = |x: f64, y: f64| match () {
+            () if y > 0.7 + 0.08 * (x * 6.0).sin() => 0xFF1F_3A78,
+            () if (x - 0.65).hypot(y - 0.44) < 0.15 => 0xFFFF_F3D6,
+            () => blend(0xFF6B_3FA0, 0xFFE2_734F, y),
+        };
+        let white = |x: f64, _: f64| if x > 0.7 { 0xFFFF_E9E0 } else { WHITE };
+        type Paint<'a> = &'a dyn Fn(f64, f64) -> u32;
+        let covers: [(&str, Paint); 2] = [("Dusk", &dusk), ("White", &white)];
+        for (name, paint) in covers {
+            let cover = [48, 112, 32].map(|size: usize| {
+                let at = |i: usize| i as f64 / size as f64;
+                (size, (0..size * size).map(|i| paint(at(i % size), at(i / size))).collect::<Vec<_>>())
+            });
+            let mut music = song("A song");
+            let colour = islet_core::cover::colour(&cover[1].1, 112);
+            music.song.cover = Some(Cover::test(cover, colour).into());
+            let music = NowPlaying::new(music.song);
+            for (part, room, steps) in [("", 0.0, 200), ("Lyrics", 120.0, 200), ("Opening", 0.0, 5)] {
+                let mut motion = Motion::new(Surface::Music, 1.0);
+                motion.change(Surface::MusicCard, true);
+                motion.make_room(room, 0.0, false);
+                (0..steps).for_each(|_| motion.step(1.0 / 60.0));
+                let mut canvas = Canvas::new(440.0, 330.0, 2.0).unwrap();
+                let look = Look { theme: Theme::AlbumTint, ..OPEN };
+                draw(&mut canvas, Scene { look, ..scene(&motion, &clock, &music, &level) }, None);
+                canvas.save(&folder.join(format!("Wash{name}{part}.png"))).unwrap();
+                if steps == 200 {
+                    // Between the title and the progress line there's only the cover.
+                    let light = (400..560).map(|x| canvas.pixel(x, 160) >> 8 & 0xFF).max().unwrap();
+                    assert!((8..0x70).contains(&light), "{name}{part}: {light}");
+                }
+            }
+        }
+    }
+
+    /// Saves the pills on a wallpaper beside one with Smooth's own numbers (left), to look at. The columns are plain,
+    /// with the weather's picture, and both again with the pointer on them.
+    #[test]
+    fn among_smooths_pills_the_island_looks_like_one_of_them() {
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        const SCALE: f64 = 1.5;
+        let mut clock = Clock::default();
+        clock.update(Now { month: 9, day: 30, weekday: 3, hour: 22, minute: 42, hours24: true });
+        let (music, level) = (song("A song"), Level::new());
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let outside = Outside { icon: 0xE753, temperature: utf16("21°"), words: vec![] };
+        let weather = islet_core::weather::Weather { temperature: 21.0, code: 2, wind: 15.0, cloud: 40.0, is_day: true, sunrise: 21_600, sunset: 64_800 };
+        let running = Timer::Running { ends: 200 * SECOND, total: 300 * SECOND };
+        let (across, down) = (1890, 324);
+        for (name, on_light, walls) in [("Dark", false, [0xFF2A_5FB8, 0xFFC0_6A58]), ("Light", true, [0xFF8F_B4D8, 0xFFE0_A890])] {
+            let mut cells: Vec<u32> = (0..across * down).map(|i| blend(walls[0], walls[1], (i % across % 378) as f64 / 378.0)).collect();
+            let mut lay = |canvas: &Canvas, column: usize, row: usize| {
+                for (x, y) in (0..canvas.height).flat_map(|y| (0..canvas.width).map(move |x| (x, y))) {
+                    let (seen, at) = (canvas.pixel(x, y), (row * 81 + 12 + y as usize) * across + column * 378 + 12 + x as usize);
+                    cells[at] = blend(cells[at], seen, f64::from(seen >> 24) / 255.0);
+                }
+            };
+            for (row, surface) in [Surface::Clock, Surface::Music, Surface::SmallClock, Surface::Timer].into_iter().enumerate() {
+                let (w, h) = surface.size();
+                let mut theirs = Canvas::new(w, h, SCALE).unwrap();
+                theirs.on_light = on_light;
+                theirs.clear((0.0, 0.0));
+                let all = Rect { x: 0.0, y: 0.0, w, h };
+                let (body, rim) = if on_light { ([0xB3FA_F7F5, 0xC2F3_ECE7], [0xB3FF_FFFF, 0x36FF_FFFF]) } else { ([0x8416_1310, 0x9811_0E0B], [0x29FF_FFFF, 0x0CFF_FFFF]) };
+                theirs.shade(all, h / 2.0, false, &[(0.0, body[0]), (1.0, body[1])], None, 1.0);
+                theirs.shade(all, h / 2.0, false, &[(0.0, rim[0]), (1.0, rim[1])], Some(1.0 / SCALE), 1.0);
+                theirs.text(&utf16("Smooth"), (SEMIBOLD, 13.0), all, Align::Centre, WHITE, 1.0);
+                lay(&theirs, 0, row);
+                let mut plain = 0;
+                for (column, (scenic, lit)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+                    let look = Look { docked: 1.0, smooth: true, on_light, lit, ..OPEN };
+                    let (wide, high) = ((w * SCALE) as usize, (h * SCALE) as usize);
+                    let mut view = View { cells: vec![0; wide * high], across: wide, size: 1.0 / SCALE };
+                    islet_core::scene::paint_scene(&mut view.cells, wide, &weather, 60_000.0, (90.0, 90.0));
+                    let motion = Motion::new(surface, 1.0);
+                    let timer = TimerView { timer: if surface == Surface::Timer { running } else { Timer::Idle }, minutes: 15, alert: Alert::Fade };
+                    let mut canvas = Canvas::new(w, h, SCALE).unwrap();
+                    draw(&mut canvas, Scene { look, timer, weather: Some(&outside), in_clock: true, ..scene(&motion, &clock, &music, &level) }, scenic.then_some(&mut view));
+                    lay(&canvas, column + 1, row);
+                    let case = format!("{name} {surface:?} {scenic} {lit}");
+                    assert_eq!(canvas.pixel(2, 2), 0, "{case}: the ends are round");
+                    let middle = canvas.width / 2;
+                    let sum = |argb: u32| argb.to_be_bytes()[1..].iter().map(|&c| u32::from(c)).sum::<u32>();
+                    assert!(sum(canvas.pixel(middle, 0)) > sum(canvas.pixel(middle, 1)), "{case}: light along the top");
+                    let below = canvas.pixel(middle, 3);
+                    match (scenic, lit) {
+                        (false, false) => plain = below,
+                        (false, true) => assert_ne!(below, plain, "{case}: the pointer shows"),
+                        _ => {}
+                    }
+                    if !scenic {
+                        assert!((0x90..0xF0).contains(&(below >> 24)), "{case}: it's glass");
+                    }
+                }
+            }
+            let mut sheet = Canvas::new(across as f64, down as f64, 1.0).unwrap();
+            sheet.clear((0.0, 0.0));
+            sheet.cells(Rect { x: 0.0, y: 0.0, w: across as f64, h: down as f64 }, 0.0, &cells, across, 1.0, 1.0);
+            sheet.save(&folder.join(format!("AmongSmooth{name}.png"))).unwrap();
         }
     }
 
@@ -1375,6 +1540,39 @@ mod tests {
             let mut view = View { cells: vec![0; 220 * 105], across: 220, size: 2.0 };
             islet_core::scene::paint_scene(&mut view.cells, 220, &weather, now, (100.0, 45.0));
             save(file, Behind { view: &view, artist: None });
+        }
+    }
+
+    /// Saves the clock with the cat and with the dogs behind it, small and open, to look at.
+    #[test]
+    fn the_cat_and_the_dogs_are_behind_the_clock() {
+        use islet_core::pets::{Pet, paint_pet};
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut clock = Clock::default();
+        clock.update(Now { month: 9, day: 30, weekday: 3, hour: 22, minute: 42, hours24: true });
+        let (music, level) = (song("A song"), Level::new());
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let outside = Outside { icon: 0xE753, temperature: utf16("21°"), words: utf16("Clear · Kathmandu") };
+        let weather = islet_core::weather::Weather { temperature: 21.0, code: 0, wind: 9.0, cloud: 20.0, is_day: true, sunrise: 21_600, sunset: 64_800 };
+        for (name, pet, now) in [("Cat", Pet::Cat, 70_001.0), ("Dogs", Pet::Dog, 43_205.0)] {
+            for (surface, cell, clear) in [(Surface::Clock, 2.0 / 1.158, (50.0, 42.0)), (Surface::ClockCard, 4.0 / 1.158, (90.0, 60.0))] {
+                let ((w, h), motion) = (surface.size(), Motion::new(surface, 1.0));
+                let (across, down) = ((w / cell).ceil() as usize, (h / cell).ceil() as usize);
+                let mut view = View { cells: vec![0; across * down], across, size: cell };
+                paint_pet(&mut view.cells, across, pet, &weather, now, (clear.0 / cell, clear.1 / cell));
+                let mut canvas = Canvas::new(w, h, 1.158).unwrap();
+                let card = surface == Surface::ClockCard;
+                let look = Look { docked: f64::from(!card), smooth: !card, ..OPEN };
+                let shown = Scene { look, weather: Some(&outside), in_clock: true, ..scene(&motion, &clock, &music, &level) };
+                if card {
+                    draw(&mut canvas, Scene { behind: Some(Behind { view: &view, artist: None }), ..shown }, None);
+                } else {
+                    draw(&mut canvas, shown, Some(&mut view));
+                }
+                canvas.save(&folder.join(format!("{name}{surface:?}.png"))).unwrap();
+            }
         }
     }
 
@@ -1580,7 +1778,10 @@ mod tests {
             (Surface::TinyMusic, OPEN),
             (Surface::MusicCard, OPEN),
             (Surface::Music, docked),
+            (Surface::Music, Look { smooth: true, lit: true, ..docked }),
+            (Surface::SmallMusic, Look { smooth: true, on_light: true, ..docked }),
             (Surface::MusicCard, glass),
+            (Surface::MusicCard, Look { theme: Theme::AlbumTint, ..OPEN }),
         ];
         for (surface, look) in looks {
             let (w, h) = surface.size();

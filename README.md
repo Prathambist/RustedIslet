@@ -1,13 +1,14 @@
 # Rusted Islet
 
-A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: the island takes about 8 MB, without touching the graphics card.
+A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: the island takes about 6 to 12 MB, without touching the graphics card.
 
 ![The island opening into the weather, a song with its lyrics, the volume and a message](docs/preview.gif)
 
-It's still being built. [docs/ISLET-RUST.md](docs/ISLET-RUST.md) has the plan and what's done so far.
+[docs/ISLET-RUST.md](docs/ISLET-RUST.md) has the plan, what's done so far and what isn't.
+
 ## Install
 
-Once there's a release, this installs it for you alone, without administrator rights:
+This installs it for you alone, without administrator rights:
 
 ```powershell
 irm https://raw.githubusercontent.com/Prathambist/RustedIslet/main/install.ps1 | iex
@@ -27,12 +28,13 @@ irm https://raw.githubusercontent.com/Prathambist/RustedIslet/main/uninstall.ps1
 - **Notifications:** they come out of the island, and wait during Do Not Disturb.
 - **Timer:** set it from the open card.
 - **Wireless devices:** connecting, disconnecting and low batteries.
-- **Place:** hold the island for a second, then drag it along the top, the bottom or into the taskbar.
-- **Weather:** on the clock, with a small moving picture of it.
+- **Place:** hold the island for a second until the screen dims, then drag it along the top, the bottom or into the taskbar. Or right-click it and choose Place. If [Smooth](https://github.com/fursonek/smooth) is your taskbar, the island sits among its pills and comes and goes with them.
+- **Weather:** on the clock, with a small moving picture of it: a coast, a cat by the fire or dogs in a meadow.
 - **The open clock:** the artist you played most today behind it, or the weather.
 - **Listening stats:** what you played, by day, week, month or for all time, with Islet's history brought over.
 - **Clipboard history:** the texts you copied, to search and pin.
 - **File shelf:** drop files on the island and drag them off later. New screenshots land there too.
+- **Just copied:** copy a text or take a screenshot, and a small button pops up beside the island for two minutes. Click it for a small window with two tabs: your screenshots, to open or drag into a chat, and your copied texts, to search and copy again. Each tab has a button to clear it; pinned texts and the screenshot files stay.
 - **Themes:** Midnight, Graphite, Album tint, Translucent and Glass.
 - **Full-screen apps:** it hides, with a rule for each app.
 - **Full-screen player:** the song fills the screen, with its cover, controls and lyrics. It's a separate program that uses the graphics card and only runs while it's showing.

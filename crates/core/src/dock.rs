@@ -35,7 +35,7 @@ pub type Span = (f64, f64);
 /// Buttons closer than this have no room between them.
 const JOIN: f64 = 12.0;
 /// Between the island and the buttons beside it, in units.
-const PAD: f64 = 6.0;
+pub const PAD: f64 = 6.0;
 
 /// Joins buttons that touch, or nearly.
 pub fn group(mut buttons: Vec<Span>) -> Vec<Span> {

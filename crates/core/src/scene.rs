@@ -27,7 +27,7 @@ pub fn falling(code: u32) -> (f64, f64) {
 
 /// How light the sky is (0 night, 1 day), how much of sunrise's or sunset's colour it has, and how
 /// far across it the sun is, or at night the moon.
-fn sky(weather: &Weather, now: f64) -> (f64, f64, f64) {
+pub(crate) fn sky(weather: &Weather, now: f64) -> (f64, f64, f64) {
     let (rise, set) = (weather.sunrise as f64, weather.sunset as f64);
     if set <= rise {
         return (f64::from(weather.is_day), 0.0, 0.5); // a polar day or night
@@ -44,14 +44,14 @@ fn sky(weather: &Weather, now: f64) -> (f64, f64, f64) {
     (((above + 30.0) / 60.0).clamp(0.0, 1.0), (1.0 - above.abs() / 50.0).clamp(0.0, 1.0), across.clamp(0.0, 1.0))
 }
 
-struct Page<'a> {
-    pixels: &'a mut [u32],
-    w: i32,
-    h: i32,
+pub(crate) struct Page<'a> {
+    pub pixels: &'a mut [u32],
+    pub w: i32,
+    pub h: i32,
 }
 
 impl Page<'_> {
-    fn dot(&mut self, x: i32, y: i32, colour: u32, alpha: f64) {
+    pub fn dot(&mut self, x: i32, y: i32, colour: u32, alpha: f64) {
         if x >= 0 && y >= 0 && x < self.w && y < self.h && alpha > 0.0 {
             let pixel = &mut self.pixels[(y * self.w + x) as usize];
             *pixel = if alpha >= 1.0 { colour } else { mix(*pixel, colour, alpha) };
@@ -523,18 +523,18 @@ impl Coast {
     }
 }
 
-fn bayer(x: i32, y: i32) -> f64 {
+pub(crate) fn bayer(x: i32, y: i32) -> f64 {
     BAYER[(y % 4 * 4 + (x & 3)) as usize & 15] / 16.0
 }
 
-fn noise(x: f64, salt: i32) -> f64 {
+pub(crate) fn noise(x: f64, salt: i32) -> f64 {
     let i = x.floor();
     let f = x - i;
     let (a, b) = (rand(i as i32, salt), rand((i as i32).wrapping_add(1), salt));
     a + (b - a) * f * f * (3.0 - 2.0 * f)
 }
 
-fn mix(a: u32, b: u32, t: f64) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, t: f64) -> u32 {
     let part = |shift: u32| {
         let (from, to) = (f64::from(a >> shift & 255), f64::from(b >> shift & 255));
         ((from + (to - from) * t) as u32) << shift
@@ -543,7 +543,7 @@ fn mix(a: u32, b: u32, t: f64) -> u32 {
 }
 
 /// The same number for the same drop, star or tree in every frame.
-fn rand(i: i32, salt: i32) -> f64 {
+pub(crate) fn rand(i: i32, salt: i32) -> f64 {
     let n = (i as u32).wrapping_mul(374_761_393).wrapping_add((salt as u32).wrapping_mul(668_265_263));
     let n = (n ^ n >> 13).wrapping_mul(1_274_126_177);
     f64::from(n ^ n >> 16) / 4_294_967_296.0

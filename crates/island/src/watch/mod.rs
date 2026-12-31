@@ -6,6 +6,7 @@ pub mod files;
 pub mod front;
 pub mod media;
 pub mod notices;
+pub mod smooth;
 pub mod sound;
 pub mod taskbar;
 pub mod volume;

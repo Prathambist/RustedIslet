@@ -212,6 +212,16 @@ impl Canvas {
 
     /// A shape filled with a picture `across` cells wide, from its top left. Each cell is `size` units.
     pub fn cells(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64) {
+        self.fill_with(area, radius, cells, across, size, opacity, InterpolationModeNearestNeighbor);
+    }
+
+    /// The same, but the cells flow into each other.
+    pub fn soft_cells(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64) {
+        self.fill_with(area, radius, cells, across, size, opacity, InterpolationModeBilinear);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_with(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64, how: InterpolationMode) {
         let down = cells.len() / across.max(1);
         if down == 0 {
             return;
@@ -226,7 +236,9 @@ impl Canvas {
             GdipCreateBitmapFromScan0(across, down, across * 4, OPAQUE_RGB, Some(cells.as_ptr().cast_mut().cast()), &mut image);
             GdipCreateTextureIA(image.cast(), self.fading, 0.0, 0.0, across as f32, down as f32, &mut brush);
             GdipScaleTextureTransform(brush, size as f32, size as f32, MatrixOrderPrepend);
-            GdipSetInterpolationMode(self.graphics, InterpolationModeNearestNeighbor);
+            // Mirrored past its sides, so the soft ones don't mix with the opposite side.
+            GdipSetTextureWrapMode(brush, WrapModeTileFlipXY);
+            GdipSetInterpolationMode(self.graphics, how);
             GdipFillPath(self.graphics, brush.cast(), self.path);
             GdipSetInterpolationMode(self.graphics, InterpolationModeDefault);
             GdipDeleteBrush(brush.cast());

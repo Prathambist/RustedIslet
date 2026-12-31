@@ -1,6 +1,6 @@
 //! Notices what's copied, and adds it to the history on a short thread. Nothing of it stays in memory here.
 
-use crate::App;
+use crate::{App, Heard, WM_NEWS, post};
 use islet_core::clips::{LONGEST, add, worth_keeping};
 use islet_shared::clipboard::TEXT;
 use islet_shared::clips;
@@ -30,11 +30,14 @@ impl App {
 
     pub fn keep_copied(&mut self) {
         self.copied_at = None;
-        let hours = self.settings.clip_hours;
+        let (hours, hears) = (self.settings.clip_hours, self.hears.clone());
         // If no thread can be made, or the file is in use, that one isn't kept.
         let _ = Builder::new().name("copied".into()).spawn(move || {
-            if let Some(text) = copied().filter(|t| worth_keeping(t)) {
-                let _ = clips::change(hours, |all| add(all, &text, clips::now()));
+            if let Some(text) = copied().filter(|t| worth_keeping(t))
+                && clips::change(hours, |all| add(all, &text, clips::now())).is_ok()
+            {
+                let _ = hears.send(Heard::Copied);
+                post(WM_NEWS, 0, 0);
             }
         });
     }
@@ -49,7 +52,7 @@ impl App {
 }
 
 /// The text on the clipboard, unless whoever put it there asks for it not to be kept, as password managers do.
-fn copied() -> Option<String> {
+pub fn copied() -> Option<String> {
     for _ in 0..TRIES {
         // SAFETY: closed again below, on this thread.
         if unsafe { OpenClipboard(None) }.is_ok() {

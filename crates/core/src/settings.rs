@@ -2,6 +2,7 @@
 //! island uses is read. Changes are made to the file's own text, so the rest of it stays.
 
 use crate::dock::Edge;
+use crate::pets::Pet;
 use crate::players::Allowed;
 use crate::stage::Style;
 use crate::state::Surface;
@@ -116,6 +117,8 @@ pub struct Settings {
     pub town: Option<Town>,
     pub fahrenheit: bool,
     pub scenes: bool,
+    /// What's in the picture behind the clock. `None`: the weather itself.
+    pub pet: Option<Pet>,
     pub performance: Performance,
     pub show_lyrics: bool,
     /// Looks for the song's own cover when the player gives none, or only a video's picture.
@@ -191,6 +194,11 @@ impl Settings {
             town: town(&all),
             fahrenheit: on("UseFahrenheit", false),
             scenes: on("WeatherScene", true),
+            pet: match word("ClockPicture") {
+                "Cat" => Some(Pet::Cat),
+                "Dog" => Some(Pet::Dog),
+                _ => None,
+            },
             idle: match word("IdleMode") {
                 "Hide" => Surface::Hidden,
                 "Clock" | "ClockWeather" => Surface::Clock,
