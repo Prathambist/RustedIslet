@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="Rusted Islet's logo: a black pill turning to rust" width="96">
+
 # Rusted Islet
 
 A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: the island takes about 6 to 12 MB, without touching the graphics card.
