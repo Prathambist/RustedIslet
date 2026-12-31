@@ -3,9 +3,11 @@
 #![windows_subsystem = "windows"]
 
 mod clips;
+mod fade;
 mod listening;
 mod look;
 mod paint;
+mod palette;
 mod update;
 mod window;
 

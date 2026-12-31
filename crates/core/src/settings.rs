@@ -131,6 +131,10 @@ pub struct Settings {
     /// Scrolling changes the player's own volume, not the PC's.
     pub scroll_player: bool,
     pub hide_in_fullscreen: bool,
+    /// The full-screen player comes while music plays and nobody's at the PC.
+    pub screensaver: bool,
+    /// How long nobody has to be there for that.
+    pub screensaver_minutes: u32,
     /// Notifications come out of the island.
     pub show_notices: bool,
     /// What they say too, not only who they're from.
@@ -166,6 +170,8 @@ impl Settings {
         let on = |name: &str, default: bool| all.get(name).and_then(Value::as_bool).unwrap_or(default);
         let word = |name: &str| all.get(name).and_then(Value::as_str).unwrap_or("");
         let show_volume = on("ShowSystemStatus", true);
+        // In Islet 0 minutes once meant off, before it had a switch.
+        let away = all.get("ScreensaverMinutes").and_then(Value::as_i64).unwrap_or(5);
         Some(Self {
             size: match word("Size") {
                 "Small" => 0.88,
@@ -191,9 +197,11 @@ impl Settings {
                 "Circle" => Surface::Circle,
                 _ => Surface::TinyClock,
             },
-            // shortcut: Islet's circle, tiny and line looks for music show as the nearest pill until they're built.
             music: match word("MusicLook") {
-                "Small" | "Tiny" | "Line" => Surface::SmallMusic,
+                "Disc" => Surface::DiscMusic,
+                "Small" => Surface::SmallMusic,
+                "Tiny" => Surface::TinyMusic,
+                "Line" => Surface::LineMusic,
                 _ => Surface::Music,
             },
             performance: match word("Performance") {
@@ -223,6 +231,8 @@ impl Settings {
             scroll_volume: on("ScrollVolumeEnabled", true),
             scroll_player: word("ScrollTarget") != "System",
             hide_in_fullscreen: on("HideInFullscreen", true),
+            screensaver: on("ScreensaverEnabled", away > 0),
+            screensaver_minutes: if away > 0 { away.min(1_440) as u32 } else { 5 },
             show_notices: on("ShowNotifications", true),
             show_message: on("NotifyShowMessage", true),
             hide_popups: on("HideWindowsPopups", false),
@@ -368,6 +378,29 @@ mod tests {
         assert_eq!((s.idle, s.music, s.performance), (Surface::TinyClock, Surface::SmallMusic, Performance::High));
         assert_eq!(s.rest_after, Some(Duration::from_secs(5)));
         assert!(!s.allowed.other_sites && s.allowed.spotify);
+    }
+
+    #[test]
+    fn reads_each_music_look() {
+        for (name, shape) in [
+            ("Pill", Surface::Music),
+            ("Disc", Surface::DiscMusic),
+            ("Small", Surface::SmallMusic),
+            ("Tiny", Surface::TinyMusic),
+            ("Line", Surface::LineMusic),
+        ] {
+            assert_eq!(Settings::read(&format!(r#"{{"MusicLook":"{name}"}}"#)).unwrap().music, shape, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_screensaver_reads_as_islets_does() {
+        let reads = |text| Settings::read(text).map(|s| (s.screensaver, s.screensaver_minutes)).unwrap();
+        assert_eq!(reads("{}"), (true, 5));
+        assert_eq!(reads(r#"{ "ScreensaverEnabled": false, "ScreensaverMinutes": 10 }"#), (false, 10));
+        assert_eq!(reads(r#"{ "ScreensaverMinutes": 30 }"#), (true, 30));
+        assert_eq!(reads(r#"{ "ScreensaverMinutes": 0 }"#), (false, 5));
+        assert_eq!(reads(r#"{ "ScreensaverEnabled": true, "ScreensaverMinutes": 0 }"#), (true, 5));
     }
 
     #[test]

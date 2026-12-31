@@ -3,10 +3,14 @@
 pub enum Surface {
     Hidden,
     TinyClock,
+    SmallClock,
     Clock,
     Circle,
     Music,
     SmallMusic,
+    DiscMusic,
+    TinyMusic,
+    LineMusic,
     /// Volume or brightness, as a pill, a small pill or a ring.
     Level,
     SmallLevel,
@@ -22,13 +26,17 @@ pub enum Surface {
 }
 
 impl Surface {
-    pub const ALL: [Surface; 14] = [
+    pub const ALL: [Surface; 18] = [
         Self::Hidden,
         Self::TinyClock,
+        Self::SmallClock,
         Self::Clock,
         Self::Circle,
         Self::Music,
         Self::SmallMusic,
+        Self::DiscMusic,
+        Self::TinyMusic,
+        Self::LineMusic,
         Self::Level,
         Self::SmallLevel,
         Self::LevelRing,
@@ -44,10 +52,13 @@ impl Surface {
         match self {
             Surface::Hidden => (100.0, 28.0),
             Surface::TinyClock => (64.0, 24.0),
+            Surface::SmallClock => (112.0, 30.0),
             Surface::Clock => (210.0, 38.0),
-            Surface::Circle | Surface::LevelRing => (38.0, 38.0),
+            Surface::Circle | Surface::DiscMusic | Surface::LevelRing => (38.0, 38.0),
             Surface::Music => (236.0, 38.0),
             Surface::SmallMusic | Surface::Timer => (112.0, 30.0),
+            Surface::TinyMusic => (84.0, 24.0),
+            Surface::LineMusic => (120.0, 10.0),
             Surface::Level => (264.0, 38.0),
             Surface::SmallLevel => (150.0, 30.0),
             Surface::Notice => (370.0, 76.0),
@@ -62,7 +73,7 @@ impl Surface {
     }
 
     pub fn has_bars(self) -> bool {
-        matches!(self, Surface::Music | Surface::SmallMusic | Surface::MusicCard)
+        matches!(self, Surface::Music | Surface::SmallMusic | Surface::DiscMusic | Surface::TinyMusic | Surface::MusicCard)
     }
 }
 
@@ -112,7 +123,13 @@ pub fn choose(i: Inputs) -> Surface {
     if i.hovering {
         return if i.music == Music::None { Surface::ClockCard } else { Surface::MusicCard };
     }
-    let resting = if i.music == Music::Active { i.music_look } else { i.idle_look };
+    let resting = match i.music_look {
+        _ if i.music != Music::Active => i.idle_look,
+        // These have no room for a timer beside the song.
+        Surface::DiscMusic if i.timer != TimerShows::No => Surface::Circle,
+        Surface::TinyMusic | Surface::LineMusic if i.timer != TimerShows::No => Surface::SmallMusic,
+        look => look,
+    };
     if !i.level_showing {
         return match resting {
             _ if i.notice_showing => Surface::Notice,
@@ -122,8 +139,8 @@ pub fn choose(i: Inputs) -> Surface {
     }
     // A level takes the form of what it covers.
     match resting {
-        Surface::Circle => Surface::LevelRing,
-        Surface::TinyClock | Surface::SmallMusic => Surface::SmallLevel,
+        Surface::Circle | Surface::DiscMusic => Surface::LevelRing,
+        Surface::TinyClock | Surface::SmallClock | Surface::SmallMusic | Surface::TinyMusic | Surface::LineMusic => Surface::SmallLevel,
         _ => Surface::Level,
     }
 }
@@ -174,6 +191,32 @@ mod tests {
         let playing = Inputs { music: Music::Active, idle_look: Surface::Circle, ..level };
         assert_eq!(choose(playing), Surface::Level);
         assert_eq!(choose(Inputs { music_look: Surface::SmallMusic, ..playing }), Surface::SmallLevel);
+        for (music_look, form) in [
+            (Surface::DiscMusic, Surface::LevelRing),
+            (Surface::TinyMusic, Surface::SmallLevel),
+            (Surface::LineMusic, Surface::SmallLevel),
+        ] {
+            assert_eq!(choose(Inputs { music_look, ..playing }), form);
+        }
+    }
+
+    #[test]
+    fn the_smallest_music_looks_make_way_for_a_timer() {
+        for (music_look, with_timer) in [
+            (Surface::Music, Surface::Music),
+            (Surface::SmallMusic, Surface::SmallMusic),
+            (Surface::DiscMusic, Surface::Circle),
+            (Surface::TinyMusic, Surface::SmallMusic),
+            (Surface::LineMusic, Surface::SmallMusic),
+        ] {
+            let playing = Inputs { music: Music::Active, music_look, ..REST };
+            assert_eq!(choose(playing), music_look);
+            for timer in [TimerShows::Counting, TimerShows::Ringing] {
+                assert_eq!(choose(Inputs { timer, ..playing }), with_timer);
+            }
+        }
+        let paused = Inputs { music: Music::Resting, music_look: Surface::LineMusic, ..REST };
+        assert_eq!(choose(paused), Surface::Clock);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use islet_core::release::{Latest, Version, latest};
 use islet_shared::web::{Limits, Web};
-use islet_shared::{ISLAND, SETTINGS, home, installed, island};
+use islet_shared::{ISLAND, PLAYER, SETTINGS, home, installed, island};
 use std::fs;
 use std::io;
 use std::os::windows::process::CommandExt;
@@ -27,7 +27,7 @@ const ZIP: &str = "RustedIslet-win-x64.zip";
 const KEY: &str = "pNGdcQG3b4/+tGyz8nOOuKAg5bt235ti/0gbMawJifyY9cAMgk66W4/OnbUbXT9wc/2Gj7i+l9L1stssQHLdjWrfTC+H9luGw8QBkjTUkbbbs4WwixZi3Uihdi4F9RYk3I4pexhGh4m7drgZgP6COcrnPca66cc4HPbGigoNKCUHl7cdoDg+cy0oZyWV1ikJeBI1fqmA13de0rxS2kp8EkQw7SM/LSuJE1qXVy9M0aO5z3quChpasZurkoDM/tPThDJlZtQAVtXuUP4uqXMOu4kJa9KAdxvcNu1B+hEpuSYLDYN3/7d8pKA3Ux/hsIwP9y0CqHMOGpahGoehvvJqPEGgJm9NjqqvWi8d21j0ARqnUhQ+53OAgqxOdmrXmCCel7u5/Hf90vSAVDSGzhovoKnZRlcbHkHZVs6Nb6ql1CyU2Rux9ZOWHvi1lmE+zGJPr8dm9T1NzECIe7pp2lCOeePwWglghT0pwl1qZvd7HAf6eDA6x02DsRqmHxLyAuhJ";
 
 /// What a release holds. The version only has to match.
-const FILES: [&str; 3] = [ISLAND, SETTINGS, "islet.ico"];
+const FILES: [&str; 4] = [ISLAND, SETTINGS, "islet.ico", PLAYER];
 const VERSION: &str = "version.txt";
 /// Left in the program's folder: a version that didn't start.
 const FAILED: &str = "failed.txt";
@@ -310,12 +310,14 @@ mod tests {
             fs::write(from.join(name), name).unwrap();
         }
         fs::write(from.join(VERSION), "1.2.3\r\n").unwrap();
-        let whole = zip(&from, &[FILES[0], FILES[1], FILES[2], VERSION]);
+        let whole = zip(&from, &[&FILES[..], &[VERSION]].concat());
         let into = from.join("into");
         unpack(&whole, &into, Version(1, 2, 3)).unwrap();
         assert_eq!(fs::read_to_string(into.join(SETTINGS)).unwrap(), SETTINGS);
         assert!(unpack(&whole, &into, Version(1, 2, 4)).is_err(), "an old release under a new name");
         assert!(unpack(&zip(&from, &[ISLAND, VERSION]), &into, Version(1, 2, 3)).is_err());
+        let without_player = zip(&from, &[ISLAND, SETTINGS, "islet.ico", VERSION]);
+        assert!(unpack(&without_player, &into, Version(1, 2, 3)).is_err());
         assert!(unpack(b"oops", &into, Version(1, 2, 3)).is_err());
         fs::remove_dir_all(from).unwrap();
     }
@@ -333,7 +335,7 @@ mod tests {
         swap(&home, &new).unwrap();
         assert!(FILES.iter().all(|name| read(name) == "2"));
         // The version after that lacks its last file.
-        for name in &FILES[..2] {
+        for name in &FILES[..FILES.len() - 1] {
             fs::write(new.join(name), "3").unwrap();
         }
         assert!(swap(&home, &new).is_err());
@@ -347,6 +349,22 @@ mod tests {
         assert!(swap(&home, &new).is_err());
         assert!(FILES.iter().all(|name| read(name) == "2"));
         drop(running);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_swap_adds_a_file_the_old_version_never_had() {
+        let home = folder("without-player");
+        let new = home.join("new");
+        fs::create_dir(&new).unwrap();
+        for name in FILES {
+            fs::write(new.join(name), "2").unwrap();
+            if name != PLAYER {
+                fs::write(home.join(name), "1").unwrap();
+            }
+        }
+        swap(&home, &new).unwrap();
+        assert!(FILES.iter().all(|name| fs::read_to_string(home.join(name)).unwrap() == "2"));
         fs::remove_dir_all(home).unwrap();
     }
 

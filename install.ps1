@@ -16,8 +16,8 @@ $ReleaseKey = "<RSAKeyValue><Modulus>pNGdcQG3b4/+tGyz8nOOuKAg5bt235ti/0gbMawJify
 $InstallDir = Join-Path $env:LOCALAPPDATA "RustedIslet"
 $Shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Rusted Islet.lnk"
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$Names = "rustedislet", "rustedislet-settings"
-$Files = "rustedislet.exe", "rustedislet-settings.exe", "islet.ico"
+$Names = "rustedislet", "rustedislet-settings", "rustedislet-player"
+$Files = "rustedislet.exe", "rustedislet-settings.exe", "rustedislet-player.exe", "islet.ico"
 
 function Install-RustedIslet {
     Write-Host ""
@@ -64,7 +64,9 @@ function Install-RustedIslet {
             if (-not (Test-Path (Join-Path $new $file))) { throw "The release has no $file." }
         }
 
-        $running = Get-Process $Names -ErrorAction SilentlyContinue
+        # A player from another folder, such as a build of your own, is left alone.
+        $running = Get-Process $Names -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne "rustedislet-player" -or ($_.Path -and (Split-Path $_.Path) -eq $InstallDir) }
         if ($running) {
             $running | Stop-Process -Force
             $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue

@@ -1,4 +1,4 @@
-//! What the island and its Settings program both need from Windows.
+//! What the island, its Settings program and its full-screen player need from Windows.
 
 pub mod clipboard;
 pub mod clips;
@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP};
 use windows::core::{HSTRING, PCWSTR, w};
 
 pub const ISLAND: &str = "rustedislet.exe";
 pub const SETTINGS: &str = "rustedislet-settings.exe";
+pub const PLAYER: &str = "rustedislet-player.exe";
 
 /// The island's window class, and the name of its lock.
 pub const ISLAND_WINDOW: PCWSTR = w!("RustedIslet");
@@ -25,6 +26,21 @@ pub const WM_SETTINGS: u32 = WM_APP + 100;
 pub const WM_UPDATE: u32 = WM_APP + 101;
 /// To the island: add what was just listened to to the files, which (1) were changed.
 pub const WM_SAVE: u32 = WM_APP + 102;
+
+/// To the island: answers with the colour of the song that's playing, or 0.
+pub const WM_COLOUR: u32 = WM_APP + 103;
+
+/// To the island from the full-screen player: one of these, and for the last a time in the song.
+pub const WM_PLAYER: u32 = WM_APP + 104;
+/// Its window, as the other number, is ready for the song.
+pub const PLAYER_READY: usize = 0;
+pub const PLAYER_PLAY_PAUSE: usize = 1;
+pub const PLAYER_NEXT: usize = 2;
+pub const PLAYER_PREVIOUS: usize = 3;
+pub const PLAYER_SEEK: usize = 4;
+/// To the player, with `WM_COPYDATA`: the song, or its cover as a picture file, empty if there's none.
+pub const SENDS_SONG: usize = 1;
+pub const SENDS_COVER: usize = 2;
 
 /// Another file in the running program's own folder.
 pub fn beside(name: &str) -> Option<PathBuf> {
@@ -45,6 +61,14 @@ pub fn installed() -> bool {
 pub fn island() -> Option<HWND> {
     // SAFETY: only looks for a window by a constant name.
     unsafe { FindWindowW(ISLAND_WINDOW, None) }.ok()
+}
+
+/// The playing song's colour, as the island knows it. An older island or none gives `None`.
+pub fn song_colour() -> Option<u32> {
+    let mut colour = 0;
+    // SAFETY: the number is live for the call, which gives up on an island that doesn't answer soon.
+    unsafe { SendMessageTimeoutW(island()?, WM_COLOUR, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut colour)) };
+    (colour != 0).then_some(colour as u32)
 }
 
 pub fn tell_settings_changed() {

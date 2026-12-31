@@ -1,7 +1,7 @@
 //! The Listening page: what was played, how much and when, as Islet showed it. It's one control that
 //! draws everything itself, with a window over it for a song, artist or album up close.
 
-use crate::look::Look;
+use crate::look::{self, Look};
 use crate::paint::{self, Align, Area, Canvas, Fill, Picture, argb_of, line};
 use islet_core::cover::{blend, stand_in, tone_between};
 use islet_core::date::{Date, duration, hour_name, tight};
@@ -92,22 +92,24 @@ struct Inks {
     accent: u32,
     soft: u32,
     accent_text: u32,
+    light: bool,
 }
 
 impl Inks {
     fn new(look: &Look) -> Self {
         let c = &look.colours;
-        // The page's own blue, a little brighter than behind white letters.
-        let accent = if c.contrast { argb_of(c.accent) } else { 0xFF0A_84FF };
+        let accent = argb_of(c.accent);
         Self {
             card: argb_of(c.card),
             line: argb_of(c.line),
             text: argb_of(c.text),
             dim: argb_of(c.dim),
-            control: argb_of(c.button),
+            // It's on the page itself too, where a light button wouldn't show.
+            control: argb_of(if c.light { c.hot } else { c.button }),
+            light: c.light,
             accent,
-            soft: accent & 0xFF_FFFF | 48 << 24,
-            accent_text: if c.contrast { argb_of(c.text) } else { tone_between(accent, 0.74, 0.5, 1.0) },
+            soft: accent & 0xFF_FFFF | (if c.light { 34 } else { 48 }) << 24,
+            accent_text: argb_of(if c.contrast { c.text } else { c.on_picked }),
         }
     }
 }
@@ -436,7 +438,7 @@ impl Shown {
     /// The top song, large, over a wash of its cover's colour.
     fn hero(&self, s: &mut Sheet, song: &Ranked) {
         let colour = s.picture(song, 104.0).map_or_else(|| stand_in(&song.name, &song.artist).0, |p| p.colour());
-        let tint = tone_between(colour, 0.2, 0.3, 0.75);
+        let tint = tone_between(colour, if s.ink.light { 0.86 } else { 0.2 }, 0.3, 0.75);
         let area = Area { x: 0.0, y: s.y, w: s.width, h: 142.0 };
         s.canvas.fill(area, 14.0, &Fill::Shade(&[(tint, 0.0), (s.ink.card, 1.0)], (1.0, 1.0)));
         s.canvas.fill(area, 14.0, &Fill::Edge(s.ink.line, 1.0));
@@ -1232,10 +1234,8 @@ pub fn open() {
         s.day = local_now().date;
         (s.today, s.searched) = (s.day, false);
     });
-    let mut moves = windows::core::BOOL(1);
-    // SAFETY: the flag is live.
-    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut moves).cast()), Default::default()) };
-    with(|s| s.opened = moves.as_bool().then(Instant::now));
+    let moves = look::moves();
+    with(|s| s.opened = moves.then(Instant::now));
     read(true);
 }
 
@@ -1302,7 +1302,7 @@ fn tips(window: HWND) -> HWND {
     unsafe {
         let made = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASS, None, style, 0, 0, 0, 0, Some(window), None, None, None);
         let Ok(tips) = made else { return HWND::default() };
-        let _ = SetWindowTheme(tips, w!("DarkMode_Explorer"), None);
+        let _ = SetWindowTheme(tips, with(|s| Some(s.look.theme())).unwrap_or(PCWSTR::null()), None);
         let tool = TTTOOLINFOW {
             cbSize: size_of::<TTTOOLINFOW>() as u32,
             uFlags: TTF_IDISHWND | TTF_SUBCLASS,
@@ -1814,7 +1814,7 @@ mod tests {
     fn a_picture_to_look_at() {
         crate::look::start();
         // SAFETY: the desktop's window is always there.
-        let look = Look::new(unsafe { GetDesktopWindow() });
+        let look = Look::new(unsafe { GetDesktopWindow() }, &crate::palette::find("", 0));
         let kept = History::open().unwrap().read().unwrap();
         for (view, name) in VIEWS.iter().enumerate() {
             let shown = Shown::new(&kept, view, local_now().date.plus(-2), [false; 3], "");

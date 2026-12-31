@@ -83,6 +83,54 @@ pub fn blend(a: u32, b: u32, share: f64) -> u32 {
     channels(a).iter().zip(channels(b)).fold(0xFF, |made, (a, b)| made << 8 | (a + (b - a) * share).round() as u32)
 }
 
+/// A square cover, `side` pixels wide, as a soft background: its middle fills `width` by `height`, blurred
+/// by about that many pixels, and dark enough for white letters, most of all at the left.
+pub fn backdrop(pixels: &[u32], side: usize, width: usize, height: usize, blur: usize) -> Vec<u32> {
+    if side == 0 || width == 0 || height == 0 || pixels.len() / side < side {
+        return vec![];
+    }
+    let scale = width.max(height) as f64 / side as f64;
+    // Between which two of the cover's pixels it is, and how far along.
+    let place = |i: usize, length: usize| {
+        let at = ((i as f64 + 0.5 - length as f64 / 2.0) / scale + side as f64 / 2.0 - 0.5).clamp(0.0, side as f64 - 1.0);
+        (at as usize, (at as usize + 1).min(side - 1), at.fract())
+    };
+    let mut image: Vec<[f64; 3]> = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let (above, below, down) = place(y, height);
+        for x in 0..width {
+            let (left, right, across) = place(x, width);
+            let row = |y: usize| blend(pixels[y * side + left], pixels[y * side + right], across);
+            image.push(channels(blend(row(above), row(below), down)));
+        }
+    }
+    // Three plain averages, both ways, look like a proper blur. The edges go on as they end.
+    for _ in 0..3 {
+        for (lines, length, line_step, step) in [(height, width, width, 1), (width, height, 1, width)] {
+            let before = image.clone();
+            for line in 0..lines {
+                let at = |i: usize| before[line * line_step + i.min(length - 1) * step];
+                let mut sum = at(0).map(|c| c * blur as f64);
+                (0..=blur).for_each(|i| sum = add(sum, at(i), 1.0));
+                for i in 0..length {
+                    image[line * line_step + i * step] = sum.map(|c| c / (2 * blur + 1) as f64);
+                    sum = add(add(sum, at(i + blur + 1), 1.0), at(i.saturating_sub(blur)), -1.0);
+                }
+            }
+        }
+    }
+    let dark = |(i, [r, g, b]): (usize, [f64; 3])| {
+        let light = 0.299 * r + 0.587 * g + 0.114 * b;
+        let left = (0.75 + 0.25 * (i % width) as f64 / (width as f64 * 0.6)).min(1.0);
+        [r, g, b].iter().fold(0xFF, |made, c| made << 8 | (c * left / (1.0 + light / 160.0)).round() as u32)
+    };
+    image.into_iter().enumerate().map(dark).collect()
+}
+
+fn add(a: [f64; 3], b: [f64; 3], times: f64) -> [f64; 3] {
+    std::array::from_fn(|i| a[i] + b[i] * times)
+}
+
 fn channels(argb: u32) -> [f64; 3] {
     [16, 8, 0].map(|shift| f64::from(argb >> shift & 0xFF))
 }
@@ -195,5 +243,20 @@ mod tests {
         round_corners(&mut round, 20, 10.0);
         assert!(looks_like_icon(256, 256, &round, 20));
         assert!(is_square(300, 300) && is_square(640, 600) && !is_square(1280, 720) && !is_square(5, 0));
+    }
+
+    #[test]
+    fn backdrops_are_dark_faded_and_blurred() {
+        let white = backdrop(&[0xFFFF_FFFF], 1, 5, 1, 0);
+        assert!(white[0] < white[4] && white.iter().all(|p| channels(*p).iter().all(|c| *c <= 100.0)));
+        let split = [0xFFFF_0000, 0xFF00_00FF, 0xFFFF_0000, 0xFF00_00FF];
+        let mixed = backdrop(&split, 2, 20, 1, 1);
+        assert!(channels(mixed[0])[0] > channels(mixed[0])[2]);
+        assert!(channels(mixed[19])[2] > channels(mixed[19])[0]);
+        assert!(channels(mixed[10])[0] > 0.0 && channels(mixed[10])[2] > 0.0);
+        assert!(backdrop(&[], 2, 3, 3, 1).is_empty());
+        assert!(backdrop(&[], 0, 3, 3, 1).is_empty());
+        // Blurred by more than there is, one colour stays that colour.
+        assert!(backdrop(&[0xFF40_4040; 4], 2, 3, 2, 50).iter().all(|p| (0x20..=0x40).contains(&(p & 0xFF))));
     }
 }

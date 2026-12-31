@@ -26,6 +26,8 @@ pub struct Today {
     pub date: Option<Date>,
     pub seconds: f64,
     pub artist: String,
+    /// The cover of that artist's most heard song today that has one, or empty.
+    pub cover: String,
 }
 
 /// All of it, to look through.
@@ -155,6 +157,9 @@ impl History {
             if let Some(day) = all.get(&today.to_string()).map(Day::read) {
                 so_far.seconds = day.seconds;
                 so_far.artist = day.top_artist().unwrap_or("").into();
+                let known = self.known()?;
+                let cover = |song| known.song(song)?["Cover"].as_str().filter(|name| self.folder.join(COVERS).join(name).exists());
+                so_far.cover = day.songs_by(&so_far.artist).into_iter().find_map(cover).unwrap_or("").into();
             }
             if !days.is_empty() {
                 changed.push((file, all));
@@ -415,8 +420,15 @@ mod tests {
         one.covers.insert("One — A".into(), "abc.jpg".into());
         folder.write("Ours/covers/abc.jpg", "picture");
         folder.write(&format!("Ours/covers/{}", cover_name("Two — A", "")), "picture");
-        let (_, bare) = folder.open().add(&one, today).unwrap();
+        let (so_far, bare) = folder.open().add(&one, today).unwrap();
         assert!(bare.is_empty());
+        assert_eq!(so_far.cover, "abc.jpg");
+        // Another artist, heard for longer, has none.
+        let mut other = heard("2026-11-09", "Long", 60.0);
+        let day = other.days.values_mut().next().unwrap();
+        (day.artists, day.songs) = ([("B".into(), 3600.0)].into(), [("Long — B".into(), 3600.0)].into());
+        let (so_far, _) = Folder::new("covers-other").open().add(&other, today).unwrap();
+        assert_eq!((so_far.artist.as_str(), so_far.cover.as_str()), ("B", ""));
         assert!(folder.open().add(&heard("2026-11-09", "Two", 1.0), today).unwrap().1.is_empty());
         folder.open().change(|k| k.song_mut("Three — A")["NotFoundOn"] = "2026-11-09".into()).unwrap();
         let kept = folder.open().read().unwrap();

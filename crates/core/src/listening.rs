@@ -189,6 +189,11 @@ impl Day {
     pub fn top_artist(&self) -> Option<&str> {
         ranking(&self.artists).first().map(|a| a.0)
     }
+
+    /// The most heard first.
+    pub fn songs_by(&self, artist: &str) -> Vec<&str> {
+        ranking(&self.songs).into_iter().map(|s| s.0).filter(|s| split(s).1 == artist).collect()
+    }
 }
 
 /// The longest first.

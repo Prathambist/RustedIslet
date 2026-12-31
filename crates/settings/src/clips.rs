@@ -71,9 +71,7 @@ pub fn fill(list: HWND, count: HWND, look: Rc<Look>, query: String) {
     // SAFETY: the list is live and this thread's.
     unsafe {
         SendMessageW(list, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(look.px(ROW) as isize)));
-        if !look.colours.contrast {
-            let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
-        }
+        let _ = SetWindowTheme(list, look.theme(), None);
         let _ = SetWindowSubclass(list, Some(on_list), 0, 0);
     }
     show();

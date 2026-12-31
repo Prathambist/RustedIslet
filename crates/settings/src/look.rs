@@ -1,13 +1,17 @@
 //! Colours, letters and rounded shapes. Everything is drawn without the graphics card.
 
+use crate::paint::{argb_of, colour_of};
+use crate::palette::Palette;
+use islet_core::cover::{blend, tone_between};
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 /// As Windows writes them: blue, green, red.
 #[derive(Clone, Copy)]
@@ -23,15 +27,26 @@ pub struct Colours {
     pub hot_row: COLORREF,
     /// Between rows, and around cards.
     pub line: COLORREF,
+    /// Around options, buttons and boxes.
+    pub edge: COLORREF,
+    /// A switch's track, and its knob.
     pub off: COLORREF,
+    pub on: COLORREF,
+    pub knob: COLORREF,
     pub accent: COLORREF,
     pub on_accent: COLORREF,
+    /// Behind a chosen option, and its letters.
+    pub picked: COLORREF,
+    pub on_picked: COLORREF,
+    /// Behind the page that's open, in the list of pages.
+    pub chosen: COLORREF,
+    pub light: bool,
     /// The owner's own colours, which Windows' controls then use too.
     pub contrast: bool,
 }
 
 impl Colours {
-    fn read() -> Self {
+    fn read(palette: &Palette) -> Self {
         let mut high = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
         let size = high.cbSize;
         // SAFETY: the structure is live and as long as said.
@@ -51,26 +66,47 @@ impl Colours {
                 hot: of(COLOR_BTNFACE),
                 hot_row: of(COLOR_WINDOW),
                 line: of(COLOR_WINDOWTEXT),
+                edge: of(COLOR_WINDOWTEXT),
                 off: of(COLOR_GRAYTEXT),
+                on: of(COLOR_HIGHLIGHT),
+                knob: of(COLOR_HIGHLIGHTTEXT),
                 accent: of(COLOR_HIGHLIGHT),
                 on_accent: of(COLOR_HIGHLIGHTTEXT),
+                picked: of(COLOR_HIGHLIGHT),
+                on_picked: of(COLOR_HIGHLIGHTTEXT),
+                chosen: of(COLOR_HIGHLIGHT),
+                light: false,
                 contrast: true,
             };
         }
-        let grey = |level: u32| COLORREF(level << 16 | level << 8 | level);
+        let Palette { back, side, card, accent, on, light, .. } = *palette;
+        let text = if light { 0x1C_1C1E } else { 0xF5_F5F7 };
+        // As far from the card's colour to the letters'.
+        let toward = |share| colour_of(blend(card, text, share));
+        let [r, g, b] = [accent >> 16, accent >> 8, accent].map(|c| f64::from(c & 0xFF) / 255.0);
+        let bright = 0.2126 * r.powf(2.2) + 0.7152 * g.powf(2.2) + 0.0722 * b.powf(2.2);
+        let button = if light { blend(card, side, 0.6) } else { blend(card, text, 0.07) };
         Self {
-            back: COLORREF(0x1E_1C1C),
-            side: COLORREF(0x18_1616),
-            card: COLORREF(0x2C_2A2A),
-            text: grey(0xF2),
-            dim: COLORREF(0xAC_A6A6),
-            button: COLORREF(0x40_3C3C),
-            hot: COLORREF(0x4F_4A4A),
-            hot_row: COLORREF(0x34_3131),
-            line: COLORREF(0x3A_3737),
-            off: COLORREF(0x6A_6666),
-            accent: COLORREF(0xD9_6900),
-            on_accent: grey(0xFF),
+            back: colour_of(back),
+            side: colour_of(side),
+            card: colour_of(card),
+            text: colour_of(text),
+            dim: toward(if light { 0.68 } else { 0.6 }),
+            // On white, grey would look dull beside a tinted side.
+            button: colour_of(button),
+            hot: if light { colour_of(side) } else { toward(0.14) },
+            hot_row: toward(0.035),
+            line: toward(0.07),
+            edge: toward(0.12),
+            off: toward(0.2),
+            on: colour_of(on),
+            knob: colour_of(0xFF_FFFF),
+            accent: colour_of(accent),
+            on_accent: colour_of(if bright > 0.3 { 0x14_1416 } else { 0xFF_FFFF }),
+            picked: colour_of(blend(button, accent, if light { 0.18 } else { 0.24 })),
+            on_picked: colour_of(tone_between(accent, if light { 0.36 } else { 0.74 }, 0.5, 1.0)),
+            chosen: colour_of(blend(side, accent, if light { 0.14 } else { 0.19 })),
+            light,
             contrast: false,
         }
     }
@@ -82,6 +118,7 @@ pub struct Look {
     pub title: HFONT,
     pub heading: HFONT,
     pub text: HFONT,
+    pub strong: HFONT,
     pub small: HFONT,
     pub icons: HFONT,
     pub arrow: HFONT,
@@ -93,7 +130,7 @@ pub struct Look {
 }
 
 impl Look {
-    pub fn new(window: HWND) -> Self {
+    pub fn new(window: HWND, palette: &Palette) -> Self {
         // SAFETY: `window` is live, and the names are constants.
         unsafe {
             let scale = f64::from(GetDpiForWindow(window)) / 96.0;
@@ -102,13 +139,14 @@ impl Look {
                 let (set, out, clip) = (DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS);
                 CreateFontW(height, 0, 0, 0, weight.0 as i32, 0, 0, 0, set, out, clip, CLEARTYPE_QUALITY, 0, name)
             };
-            let colours = Colours::read();
+            let colours = Colours::read(palette);
             let letters = w!("Segoe UI");
             Self {
                 scale,
                 title: font(24.0, FW_SEMIBOLD, letters),
                 heading: font(13.0, FW_SEMIBOLD, letters),
                 text: font(14.0, FW_NORMAL, letters),
+                strong: font(14.0, FW_SEMIBOLD, letters),
                 small: font(12.0, FW_NORMAL, letters),
                 icons: font(16.0, FW_NORMAL, w!("Segoe MDL2 Assets")),
                 arrow: font(10.0, FW_NORMAL, w!("Segoe MDL2 Assets")),
@@ -124,6 +162,19 @@ impl Look {
 
     pub fn px(&self, units: i32) -> i32 {
         (f64::from(units) * self.scale).round() as i32
+    }
+
+    /// What Windows draws itself, like scroll bars, to go with the colours.
+    pub fn theme(&self) -> PCWSTR {
+        if self.colours.contrast || self.colours.light { w!("Explorer") } else { w!("DarkMode_Explorer") }
+    }
+
+    /// The place of options, a button or a box to type in, without what it says. The ring is for the one with the keyboard.
+    pub fn field(&self, dc: HDC, area: RECT, fill: COLORREF, ring: bool) {
+        let c = &self.colours;
+        let edge = if c.contrast { c.text } else if ring { c.accent } else { c.edge };
+        round(dc, area, self.px(9), fill, None);
+        round(dc, area, self.px(9), edge, Some(self.px(if ring { 2 } else { 1 }) as f32));
     }
 
     /// How large the text is, wrapped at that width.
@@ -146,7 +197,7 @@ impl Drop for Look {
     fn drop(&mut self) {
         // SAFETY: all made in `new`, and nothing uses them once the window has its next look.
         unsafe {
-            for font in [self.title, self.heading, self.text, self.small, self.icons, self.arrow] {
+            for font in [self.title, self.heading, self.text, self.strong, self.small, self.icons, self.arrow] {
                 let _ = DeleteObject(font.into());
             }
             for brush in [self.back, self.side, self.card, self.button, self.line] {
@@ -177,7 +228,37 @@ pub fn start() {
     let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
     let mut token = 0;
     // SAFETY: both are live. If it fails, shapes stay away and the words still show.
-    unsafe { GdiplusStartup(&mut token, &input, null_mut()) };
+    unsafe {
+        GdiplusStartup(&mut token, &input, null_mut());
+        let _ = BufferedPaintInit();
+    }
+}
+
+/// `share` of the way from one colour to another.
+pub fn mix(a: COLORREF, b: COLORREF, share: f64) -> COLORREF {
+    colour_of(blend(argb_of(a), argb_of(b), share))
+}
+
+/// Whether Windows is set to animate.
+pub fn moves() -> bool {
+    let mut moves = BOOL(1);
+    // SAFETY: the flag is live.
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut moves).cast()), Default::default()) };
+    moves.as_bool()
+}
+
+/// Draws that part in memory first, so nothing flickers.
+pub fn buffered(to: HDC, area: RECT, draw: impl FnOnce(HDC)) {
+    let mut dc = HDC::default();
+    // SAFETY: `to` is live for this call, and so is what's made until it's given back.
+    unsafe {
+        let buffer = BeginBufferedPaint(to, &area, BPBF_COMPATIBLEBITMAP, None, &mut dc);
+        // Without the memory for it, it's drawn right there.
+        draw(if buffer == 0 { to } else { dc });
+        if buffer != 0 {
+            let _ = EndBufferedPaint(buffer, true);
+        }
+    }
 }
 
 /// A shape with round corners, filled, or only its edge.

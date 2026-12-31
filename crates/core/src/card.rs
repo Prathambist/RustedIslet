@@ -18,6 +18,8 @@ pub enum Control {
     Shelf(Part),
     /// The whole notice.
     Notice,
+    /// The song over the whole screen.
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +63,9 @@ pub const TIMER_BUTTONS: [(f64, f64, f64); 2] = [(362.0, 61.0, 32.0), (362.0, BU
 
 /// The same for the shelf's.
 pub const SHELF_BUTTONS: [(f64, f64, f64); 2] = [(362.0, 25.0, 32.0), (38.0, BUTTONS_Y, 28.0)];
+
+/// The one that fills the screen with the song, beside its title.
+pub const FULL_BUTTON: (f64, f64, f64) = (320.0, 48.0, 28.0);
 
 /// The timer's button there, with `y` from the top of its room.
 pub fn timer_at(x: f64, y: f64, row: &[(TimerButton, f64, f64)]) -> Option<Control> {

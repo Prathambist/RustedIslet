@@ -9,7 +9,7 @@ $root = Split-Path $PSScriptRoot
 $from = Join-Path ([IO.Path]::GetTempPath()) ("RustedIslet-pack-" + [Guid]::NewGuid())
 [void](New-Item -ItemType Directory $from)
 try {
-    Copy-Item "$root\target\release\rustedislet.exe", "$root\target\release\rustedislet-settings.exe" $from
+    Copy-Item "$root\target\release\rustedislet.exe", "$root\target\release\rustedislet-settings.exe", "$root\target\release\rustedislet-player.exe" $from
     Copy-Item "$root\crates\island\assets\tray.ico" "$from\islet.ico"
     # Signed with the rest, so an old release can't be passed off as a new one.
     [IO.File]::WriteAllText("$from\version.txt", $Version)

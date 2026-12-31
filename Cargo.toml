@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/core", "crates/island", "crates/settings", "crates/shared"]
+members = ["crates/core", "crates/island", "crates/player", "crates/settings", "crates/shared"]
 resolver = "3"
 
 # A release's tag has to be this, with a "v" before it. Updates compare it too.
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 
 [profile.release]
 opt-level = "s"

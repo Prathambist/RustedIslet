@@ -1,6 +1,8 @@
 # Rusted Islet
 
-A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: about 8 MB, without touching the graphics card.
+A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: the island takes about 8 MB, without touching the graphics card.
+
+![The island opening into the weather, a song with its lyrics, the volume and a message](docs/preview.gif)
 
 It's still being built. [docs/ISLET-RUST.md](docs/ISLET-RUST.md) has the plan and what's done so far.
 ## Install
@@ -27,13 +29,16 @@ irm https://raw.githubusercontent.com/Prathambist/RustedIslet/main/uninstall.ps1
 - **Wireless devices:** connecting, disconnecting and low batteries.
 - **Place:** hold the island for a second, then drag it along the top, the bottom or into the taskbar.
 - **Weather:** on the clock, with a small moving picture of it.
+- **The open clock:** the artist you played most today behind it, or the weather.
 - **Listening stats:** what you played, by day, week, month or for all time, with Islet's history brought over.
 - **Clipboard history:** the texts you copied, to search and pin.
 - **File shelf:** drop files on the island and drag them off later. New screenshots land there too.
 - **Themes:** Midnight, Graphite, Album tint, Translucent and Glass.
 - **Full-screen apps:** it hides, with a rule for each app.
+- **Full-screen player:** the song fills the screen, with its cover, controls and lyrics. It's a separate program that uses the graphics card and only runs while it's showing.
+- **Screensaver:** the player comes by itself when you're away for a few minutes while music plays. Neither draws with Performance on Low.
 
-Right-click the island, or its icon beside the clock, for Settings. They're kept in `%AppData%\RustedIslet\settings.json`, copied from Islet's the first time.
+Right-click the island, or its icon beside the clock, for Settings. Ctrl+F there finds any setting, and the dots at the bottom left change the window's colours. They're kept in `%AppData%\RustedIslet\settings.json`, copied from Islet's the first time.
 
 To show lyrics, it sends the song's artist, title, album and length to Better Lyrics and LRCLIB. If the player gives no album cover, it sends the artist and title to Apple's iTunes to find one. You can turn both off in Settings.
 
@@ -69,7 +74,8 @@ The tests save a picture of every shape in `target/pictures`. With the island ru
 | `crates/core` | The rules, without any Windows calls |
 | `crates/island` | The island: `draw` is what you see, `watch` is what Windows tells it |
 | `crates/settings` | The Settings window, which also installs updates |
-| `crates/shared` | What both programs need from Windows |
+| `crates/player` | The full-screen player and screensaver, a program of its own |
+| `crates/shared` | What the programs need from Windows |
 | `docs` | The plan |
 | `tools` | The memory check, and packing a release |
 

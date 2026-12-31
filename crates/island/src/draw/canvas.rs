@@ -211,7 +211,7 @@ impl Canvas {
     }
 
     /// A shape filled with a picture `across` cells wide, from its top left. Each cell is `size` units.
-    pub fn cells(&mut self, area: Rect, radius: f64, cells: &mut [u32], across: usize, size: f64, opacity: f64) {
+    pub fn cells(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64) {
         let down = cells.len() / across.max(1);
         if down == 0 {
             return;
@@ -220,10 +220,10 @@ impl Canvas {
         self.round(area, radius);
         let (across, down) = (across as i32, down as i32);
         let (mut image, mut brush) = (null_mut(), null_mut());
-        // SAFETY: as above. The cells fill the size given and outlive the image, and what can't be
+        // SAFETY: as above. The cells fill the size given, are only read and outlive the image, and what can't be
         // made each call refuses as null.
         unsafe {
-            GdipCreateBitmapFromScan0(across, down, across * 4, OPAQUE_RGB, Some(cells.as_mut_ptr().cast()), &mut image);
+            GdipCreateBitmapFromScan0(across, down, across * 4, OPAQUE_RGB, Some(cells.as_ptr().cast_mut().cast()), &mut image);
             GdipCreateTextureIA(image.cast(), self.fading, 0.0, 0.0, across as f32, down as f32, &mut brush);
             GdipScaleTextureTransform(brush, size as f32, size as f32, MatrixOrderPrepend);
             GdipSetInterpolationMode(self.graphics, InterpolationModeNearestNeighbor);

@@ -21,6 +21,7 @@ pub mod release;
 pub mod scene;
 pub mod shelf;
 pub mod settings;
+pub mod show;
 pub mod spring;
 pub mod stage;
 pub mod state;

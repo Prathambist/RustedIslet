@@ -115,7 +115,7 @@ fn find_cover(wanted: &Wanted, scale: f64) -> Result<Option<Cover>> {
     let (_, answer) = web.text("itunes.apple.com", &wanted.itunes())?;
     let Some((host, path)) = wanted.read_itunes(&answer) else { return Ok(None) };
     let (_, picture) = web.get(&host, &path, Limits { bytes: 2 << 20, time: Duration::from_secs(10) })?;
-    Ok(cover_from(&picture, scale))
+    Ok(cover_from(&picture, scale).map(|cover| Cover { file: picture, ..cover }))
 }
 
 /// Better Lyrics first, which often knows each word's time, then LRCLIB.

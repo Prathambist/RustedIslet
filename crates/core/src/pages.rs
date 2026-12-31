@@ -25,8 +25,8 @@ pub struct Row {
 pub enum Kind {
     /// The setting, and what it is when the file doesn't say.
     Switch(&'static str, bool),
-    /// The setting, and its choices. The first is what it is when the file doesn't say.
-    Choice(&'static str, &'static [(&'static str, Is)]),
+    /// The setting, its choices, and which of them it is when the file doesn't say.
+    Choice(&'static str, &'static [(&'static str, Is)], usize),
     /// A choice for each app the file knows.
     Apps,
     AddApp,
@@ -63,8 +63,8 @@ const fn switch(name: &'static str, about: &'static str, key: &'static str, usua
     Row { name, about, kind: Kind::Switch(key, usual) }
 }
 
-const fn choice(name: &'static str, about: &'static str, key: &'static str, of: &'static [(&'static str, Is)]) -> Row {
-    Row { name, about, kind: Kind::Choice(key, of) }
+const fn choice(name: &'static str, about: &'static str, key: &'static str, usual: usize, of: &'static [(&'static str, Is)]) -> Row {
+    Row { name, about, kind: Kind::Choice(key, of, usual) }
 }
 
 /// The page that shows the listening history above its groups.
@@ -81,35 +81,38 @@ pub const PAGES: &[Page] = &[
             Group {
                 name: "Look",
                 rows: &[
-                    choice("Size", "", "Size", &[
-                        ("Default", Is::Word(&["Default"])),
+                    choice("Size", "", "Size", 1, &[
                         ("Small", Is::Word(&["Small"])),
+                        ("Default", Is::Word(&["Default"])),
                         ("Large", Is::Word(&["Large"])),
                     ]),
-                    choice("Theme", "Album tint and Glass use the cover's colour.", "Theme", &[
+                    choice("Theme", "Album tint and Glass use the cover's colour.", "Theme", 0, &[
                         ("Midnight", Is::Word(&["Midnight"])),
                         ("Graphite", Is::Word(&["Graphite"])),
                         ("Album tint", Is::Word(&["AlbumTint"])),
                         ("Translucent", Is::Word(&["Translucent"])),
                         ("Glass", Is::Word(&["Glass"])),
                     ]),
-                    choice("While music plays", "The island's shape when it isn't open.", "MusicLook", &[
-                        ("Pill with bars", Is::Word(&["Pill", "Disc"])),
-                        ("Small pill", Is::Word(&["Small", "Tiny", "Line"])),
+                    choice("While music plays", "The island's shape when it isn't open. The smallest ones make way for a timer.", "MusicLook", 0, &[
+                        ("Pill with bars", Is::Word(&["Pill"])),
+                        ("Circle with bars", Is::Word(&["Disc"])),
+                        ("Small pill", Is::Word(&["Small"])),
+                        ("Tiny", Is::Word(&["Tiny"])),
+                        ("Line", Is::Word(&["Line"])),
                     ]),
                 ],
             },
             Group {
                 name: "Position",
                 rows: &[
-                    choice("Place on the screen", "Or hold the island for a second, then drag it.", "IslandEdge", &[
+                    choice("Place on the screen", "Or hold the island for a second, then drag it.", "IslandEdge", 0, &[
                         ("Top", Is::Word(&["Top"])),
                         ("Bottom", Is::Word(&["Bottom"])),
                         ("In the taskbar", Is::Word(&["Taskbar"])),
                     ]),
-                    choice("Place along the edge", "", "IslandX", &[
-                        ("Middle", Is::Near(0.5)),
+                    choice("Place along the edge", "", "IslandX", 1, &[
                         ("Left", Is::Near(0.0)),
+                        ("Middle", Is::Near(0.5)),
                         ("Right", Is::Near(1.0)),
                     ]),
                 ],
@@ -117,16 +120,16 @@ pub const PAGES: &[Page] = &[
             Group {
                 name: "When nothing is playing",
                 rows: &[
-                    choice("Idle look", "For the weather, choose your town on the Weather page.", "IdleMode", &[
+                    choice("Idle look", "For the weather, choose your town on the Weather page.", "IdleMode", 0, &[
                         ("Tiny clock", Is::Word(&["Notch"])),
                         ("Clock", Is::Word(&["Clock"])),
                         ("Clock and weather", Is::Word(&["ClockWeather"])),
                         ("Circle", Is::Word(&["Circle"])),
                         ("Hide", Is::Word(&["Hide"])),
                     ]),
-                    choice("Go idle after the music pauses for", "", "IdleDelaySeconds", &[
-                        ("15 seconds", Is::Whole(15)),
+                    choice("Go idle after the music pauses for", "", "IdleDelaySeconds", 1, &[
                         ("5 seconds", Is::Whole(5)),
+                        ("15 seconds", Is::Whole(15)),
                         ("1 minute", Is::Whole(60)),
                         ("Only when closed", Is::Whole(0)),
                     ]),
@@ -228,10 +231,11 @@ pub const PAGES: &[Page] = &[
                         "Keep copied text for",
                         "Each entry is deleted this long after it was copied. Pinned entries stay until you delete them.",
                         "ClipboardRetentionHours",
+                        2,
                         &[
-                            ("7 days", Is::Whole(168)),
                             ("24 hours", Is::Whole(24)),
                             ("2 days", Is::Whole(48)),
+                            ("7 days", Is::Whole(168)),
                             ("14 days", Is::Whole(336)),
                             ("30 days", Is::Whole(720)),
                         ],
@@ -316,6 +320,7 @@ pub const PAGES: &[Page] = &[
                         "Scrolling controls",
                         "For web players, the player's volume is the whole browser's.",
                         "ScrollTarget",
+                        0,
                         &[("Player volume", Is::Word(&["Spotify"])), ("System volume", Is::Word(&["System"]))],
                     ),
                 ],
@@ -359,7 +364,7 @@ pub const PAGES: &[Page] = &[
                 rows: &[
                     switch(
                         "Moving picture of the weather",
-                        "Behind the Clock and weather look, with Performance on High.",
+                        "Behind the open clock on days without music. With Performance on High it moves, and is behind the Clock and weather look too.",
                         "WeatherScene",
                         true,
                     ),
@@ -371,7 +376,7 @@ pub const PAGES: &[Page] = &[
     Page {
         name: "Full screen",
         icon: '\u{E740}',
-        about: "When the island steps aside for games, videos and slide shows.",
+        about: "When the island steps aside for games, videos and slide shows, and the screensaver.",
         groups: &[
             Group {
                 name: "",
@@ -381,6 +386,22 @@ pub const PAGES: &[Page] = &[
                     "HideInFullscreen",
                     true,
                 )],
+            },
+            Group {
+                name: "Screensaver",
+                rows: &[
+                    switch(
+                        "Screensaver when you're away",
+                        "The song fills the screen. It starts only while music plays. With Performance on Low, nothing full screen is drawn.",
+                        "ScreensaverEnabled",
+                        true,
+                    ),
+                    choice("Starts after", "", "ScreensaverMinutes", 1, &[
+                        ("2 minutes", Is::Whole(2)),
+                        ("5 minutes", Is::Whole(5)),
+                        ("10 minutes", Is::Whole(10)),
+                    ]),
+                ],
             },
             Group {
                 name: "Apps with their own rule",
@@ -403,9 +424,10 @@ pub const PAGES: &[Page] = &[
                         "Performance",
                         "Low has no lyrics or moving bars. High is the smoothest, with the full lyrics view.",
                         "Performance",
+                        1,
                         &[
-                            ("Medium", Is::Word(&["Medium"])),
                             ("Low", Is::Word(&["Low"])),
+                            ("Medium", Is::Word(&["Medium"])),
                             ("High", Is::Word(&["High"])),
                         ],
                     ),
@@ -440,6 +462,22 @@ pub const PAGES: &[Page] = &[
     },
 ];
 
+/// Each page's rows that have all of the words, in their name, what they're about, their choices, or their
+/// group's or page's name.
+pub fn find(query: &str) -> Vec<(&'static Page, Vec<&'static Row>)> {
+    let query = query.to_lowercase();
+    let has = |page: &Page, group: &Group, row: &Row| {
+        let choices = if let Kind::Choice(_, choices, _) = row.kind { choices } else { &[] };
+        let texts = [page.name, group.name, row.name, row.about].into_iter().chain(choices.iter().map(|c| c.0));
+        let all = texts.collect::<Vec<_>>().join("\n").to_lowercase();
+        query.split_whitespace().all(|word| all.contains(word))
+    };
+    let rows = |page: &'static Page| {
+        page.groups.iter().flat_map(move |g| g.rows.iter().filter(move |r| has(page, g, r))).collect::<Vec<_>>()
+    };
+    PAGES.iter().map(|page| (page, rows(page))).filter(|found| !found.1.is_empty()).collect()
+}
+
 /// The settings file as the window shows it.
 pub struct Values(Map<String, Value>);
 
@@ -452,13 +490,17 @@ impl Values {
         town(&self.0)
     }
 
+    pub fn word(&self, key: &str) -> &str {
+        self.0.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
     pub fn on(&self, key: &str, usual: bool) -> bool {
         self.0.get(key).and_then(Value::as_bool).unwrap_or(usual)
     }
 
     /// `None` for a value that isn't among the choices.
-    pub fn chosen(&self, key: &str, choices: &[(&str, Is)]) -> Option<usize> {
-        let Some(value) = self.0.get(key) else { return Some(0) };
+    pub fn chosen(&self, key: &str, choices: &[(&str, Is)], usual: usize) -> Option<usize> {
+        let Some(value) = self.0.get(key) else { return Some(usual) };
         let near = |is: &Is| if let (Is::Near(at), Some(v)) = (is, value.as_f64()) { (at - v).abs() } else { f64::MAX };
         let nearest = choices.iter().map(|c| near(&c.1)).fold(f64::MAX, f64::min);
         choices.iter().position(|(_, is)| match is {
@@ -523,9 +565,9 @@ mod tests {
                     assert_eq!(means(set_switch(key, *on)), usual, "{key}");
                     assert_ne!(means(set_switch(key, !on)), usual, "{key}");
                 }
-                Kind::Choice(key, choices) => {
+                Kind::Choice(key, choices, at) => {
                     let all: Vec<_> = choices.iter().map(|c| means(set_choice(key, &c.1))).collect();
-                    assert_eq!(all[0], usual, "{key}");
+                    assert_eq!(all[*at], usual, "{key}");
                     for (i, one) in all.iter().enumerate() {
                         assert!(!all[..i].contains(one), "{key} {i}");
                     }
@@ -538,11 +580,11 @@ mod tests {
     #[test]
     fn every_choice_reads_back_as_chosen() {
         for row in rows() {
-            let Kind::Choice(key, choices) = &row.kind else { continue };
-            assert_eq!(Values::read("{}").chosen(key, choices), Some(0));
+            let Kind::Choice(key, choices, usual) = &row.kind else { continue };
+            assert_eq!(Values::read("{}").chosen(key, choices, *usual), Some(*usual));
             for (i, one) in choices.iter().enumerate() {
                 let text = change("{}", set_choice(key, &one.1)).unwrap();
-                assert_eq!(Values::read(&text).chosen(key, choices), Some(i), "{key}");
+                assert_eq!(Values::read(&text).chosen(key, choices, *usual), Some(i), "{key}");
             }
         }
     }
@@ -552,14 +594,23 @@ mod tests {
         let values = Values::read(r#"{ "MusicLook": "Tiny", "IslandX": 0.98, "IdleDelaySeconds": 30, "Size": 7 }"#);
         let chosen = |wanted: &str| {
             let row = rows().find_map(|r| match &r.kind {
-                Kind::Choice(key, choices) if *key == wanted => Some(values.chosen(key, choices).map(|i| choices[i].0)),
+                Kind::Choice(key, choices, usual) if *key == wanted => Some(values.chosen(key, choices, *usual).map(|i| choices[i].0)),
                 _ => None,
             });
             row.unwrap()
         };
-        assert_eq!(chosen("MusicLook"), Some("Small pill"));
+        assert_eq!(chosen("MusicLook"), Some("Tiny"));
         assert_eq!(chosen("IslandX"), Some("Right"));
         assert_eq!((chosen("IdleDelaySeconds"), chosen("Size")), (None, None));
+    }
+
+    #[test]
+    fn searching_needs_every_word_and_looks_at_choices_and_groups() {
+        let names = |query| find(query).iter().flat_map(|f| f.1.iter().map(|r| r.name)).collect::<Vec<_>>();
+        assert_eq!(names("GLASS"), ["Theme"]);
+        assert_eq!(names(" cover  missing "), ["Look songs up online", "Look for missing covers"]);
+        assert!(names("discord").contains(&"Discord") && names("updates check").contains(&"Check for updates automatically"));
+        assert!(names("no such thing").is_empty());
     }
 
     #[test]

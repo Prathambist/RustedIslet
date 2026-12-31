@@ -41,7 +41,7 @@ So Direct2D is out for the island, **even in software mode**, because it still l
 | --- | --- | --- |
 | `islet.exe` | always | no |
 | `islet-settings.exe` | while Settings, clipboard history or stats is open | yes |
-| `islet-player.exe` | while the full-screen lyrics player or screensaver is showing | yes |
+| `rustedislet-player.exe` | while the full-screen lyrics player or screensaver is showing | yes |
 
 When a program closes, Windows takes back all of its memory. In Islet, private memory stayed at 233-246 MB after the full-screen player closed, against about 152 MB before it was opened. Separate programs make that impossible.
 
@@ -184,11 +184,11 @@ rustedislet/
         tray.rs  alarm.rs
     settings/         rustedislet-settings.exe
       src/
-        window.rs  look.rs   the Settings window
+        window.rs  look.rs  palette.rs  fade.rs   the Settings window
         listening.rs  clips.rs   its stats and clipboard pages
         update.rs     finds, checks and installs updates
     shared/           what both programs need: web requests, the icon, messages between them
-    player/           islet-player.exe (later)
+    player/           rustedislet-player.exe: the full-screen player and screensaver
 ```
 
 `core` never calls Windows, so its rules can be tested in milliseconds. Everything Windows reports arrives as an event; the window thread is the only one that changes state.
@@ -293,12 +293,29 @@ Each step ends with something you can run. Don't start the next until its check 
 
 **Step 7 (30 December 2026):** built, with dragging: hold the island for a second, then drag it; let go, it glides to the top, the bottom or into the taskbar, and stays there. In the taskbar it keeps off the buttons, takes a smaller look where there's less room, floats just above if there's none, and hides with a taskbar that hides itself. A click opens its card. **Memory:** 8.8 to 9.3 MB docked, with the moving weather and rain, and no graphics files. **Processor:** about 6% of one core with that; the slower scenes need fewer pictures. **Smoothness while dragged:** 16.6 ms between frames, 99% under 17.7, and 0.6 ms to draw one. **Tested** with a stand-in taskbar: free, full, hiding and coming back. **Not checked:** the real taskbar's buttons, as it hides itself on this PC and didn't come up during the test (`cargo test -p island -- --ignored finds_the_real` while it shows), a light taskbar on screen, and Windows 10.
 
+**Taskbar clock (31 December 2026):** while nothing plays, the island in the taskbar is always the clock with the weather, whichever idle look is chosen, unless that is Hidden. With less room it's a 112 × 30 clock with the temperature, and with less than that it floats just above as before.
+
 - **Sliding with the taskbar:** each step only moves the window, at once, and drawing waits until 0.1 seconds after the last one. Drawing every step, fading, and asking for the buttons meanwhile left it up to 19 pixels behind on the way up and 53 on the way down; now it's 0 at every frame, measured beside a stand-in.
 - Where the buttons are is read through UI Automation, on a short thread, every 20 seconds and after another window comes in front. The weather and the search for a town also use short threads that end.
 - Left out of what Islet has: the idle scenes and seasons (about 2,000 lines of pictures), the line that shows where a hidden taskbar's island is, the outline of the landing place, the dimmed screen while dragging, and the cover's second colour in Album tint.
-- The Settings window has new dropdowns, icons, dividers and a Weather page. Its controls are still Windows' own.
+- The Settings window has options side by side in place of dropdowns, new icons, dividers and a Weather page. Its controls are still Windows' own. It has Islet's search and ten palettes too, and Album, whose colour it asks the island for every two seconds. Found settings can be changed right in the results.
 
 **Step 8 (30 December 2026):** built, except the colour picker and files in use, which the owner left out. **Memory** of the island, with the weather, 19 copied texts and 20 files: 7.3 MB at the start, 10.8 MB with the shelf open and 10.7 MB after, and no graphics files. No new libraries and no thread that stays.
+
+**Right-click menu (31 December 2026):** Windows still runs the menus, so the keyboard and screen readers work, but `menu.rs` draws the rows as in Islet: icons, a green tick, a rounded highlight. How it looks when idle moved into "When idle", now with "Clock and weather". With high contrast on, Windows draws them. The dark edge uses a function of `uxtheme.dll` that Windows doesn't document (number 135); without it only the edge would be light. Tried with keys on a hidden desktop; the edge and a screen reader haven't been checked.
+
+**Open clock (31 December 2026):** behind it is the saved cover of the day's most played artist, blurred and darkened, with the cover itself, the name and the day's listening at the bottom. It's the cover of that artist's most heard song today that has one, read on a thread that ends, and nothing is fetched for it. On days without one, or with the daily summary off, it's the moving picture of the weather, twice as large as in the taskbar: moving on High, still on Medium, and the plain card on Low. It's painted only while the card is open. Both this and the pill's scenery are the island's own background: they fill whatever shape it has up to its edge, and one blends into the other as it opens and closes, where Islet's keeps its size and fades. Checked in pictures at 125%, not yet on a real screen.
+
+**Step 9 (31 December 2026):** built. `rustedislet-player.exe` (430 KB) fills the screen with the song: its cover, a blurred copy of it drifting behind, and the lyrics lit word by word, or a large clock without lyrics. The button beside the title on the open card, or "Full screen" in the right-click menu, opens it with controls, a bar to seek with and lines to click; Esc, Space and the button at the top right work. As the screensaver it comes after 2, 5 or 10 minutes away while music plays, and goes with any key or mouse movement. "Screensaver now" in the menu starts it at once. It stays away from calls, full-screen apps, anything that keeps the display on, and a browser that plays the song in front. In the Low mode neither exists.
+
+- **How they talk:** the island starts it with its own window's number, and hides once the player says it's ready. The island sends the song and the cover's file with `WM_COPYDATA`; the player posts `WM_PLAYER` back. Each checks who the other is. The player closes itself if the island goes, or sends no song within 3 seconds.
+- **Drawing:** Direct2D through DirectComposition, every frame only while something moves, otherwise 4 times a second. The island itself still loads no graphics files.
+- **Measured** on its own, on a hidden desktop with a stand-in island: ready after 65 to 90 ms, 98 MB while open, 2.5% of one core with lyrics and 0.8% paused, and closed 0.2 to 0.4 seconds after being asked.
+- **Nothing is left behind** (release build, hidden desktop, a silent song): opened and closed 12 times, the island went from 7.4 to 9.3 MB in the first few and stayed there, handles too, with next to no processor time at rest. The player ended within half a second each time, also when the island was closed or killed. It empties Direct2D's cache after each song, which saves about 40 MB; over 240 songs it rose from 113 to 123 MB and fell back to 113. If it hangs, it ends itself within 20 seconds. 45 menus in a row left nothing, and Settings ends within 0.1 seconds.
+- **Not checked:** the player on a real screen, the screensaver coming by itself, a real call, and more than one screen.
+- **Copies of 0.2.0 update without it.** Their updater takes only the three files it knows, so the player is missing until the release after. The island then leaves out the button, and `install.ps1` adds the player at once.
+
+**Music looks** (31 December 2026): the circle, tiny and line looks are built, to Islet's measures. With a timer the circle shows only the timer, and in the taskbar the line is the small pill. Checked in saved pictures, not yet with a real song.
 
 - **Listening stats** look and count as in Islet: the six views, the details of a song, artist or album, sharing a picture, and the evening's summary. Islet's are brought over once, into `listening.json`, `listening\` and `covers\`, and counted on from there; Islet's own files are only read. What Islet counts after that isn't picked up, so don't run both. The island adds what was heard once a minute, so a power cut loses at most a minute. Left out: daily snapshots, looking up genres, the year-in-music slideshow, covers from Deezer, and links straight to a song in Spotify (it searches instead).
 - **Clipboard history** is encrypted for this Windows account (`clipboard.dat`), has no backup file, so deleted text is gone, and skips what password managers mark as private. The island records; Settings has a page to search, pin and delete, and only holds the texts while that page is open. Islet's is brought over once.

@@ -8,7 +8,9 @@
 mod alarm;
 mod copied;
 mod draw;
+mod full;
 mod keep;
+mod menu;
 mod net;
 mod place;
 mod shelf;
@@ -17,14 +19,15 @@ mod watch;
 
 use alarm::Alarm;
 use draw::canvas::Canvas;
-use draw::surfaces::{Level, NowPlaying, Outside, Scene, Shown, TimerView, View, stretched, timer_buttons};
+use draw::surfaces::{Behind, Level, NowPlaying, Outside, Scene, Shown, TimerView, View, stretched, timer_buttons};
 use draw::{canvas, surfaces};
 use islet_core::alerts::{Battery, Change as News, LastNews, Warnings};
 use islet_core::bars::{BARS, follow};
-use islet_core::card::{Control, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
+use full::{Full, Kind};
+use islet_core::card::{Control, FULL_BUTTON, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
 use islet_core::clips::Clip;
 use islet_core::clock::{Clock, Now};
-use islet_core::dock::{Place, Span};
+use islet_core::dock::{self, Place, Span};
 use islet_core::files;
 use islet_core::lyrics::{Line, Wanted, clean, is_clip, plain, shift};
 use islet_core::motion::Motion;
@@ -40,8 +43,9 @@ use islet_core::weather::Weather;
 use islet_core::history::Today;
 use islet_core::listening::Unsaved;
 use keep::Keeper;
+use menu::Row;
 use net::{Answer, Finder, Found, Question};
-use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_SAVE, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
+use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_COLOUR, WM_PLAYER, WM_SAVE, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -136,6 +140,8 @@ const MK_LBUTTON: usize = 1;
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// The number Windows gave to its message about a new taskbar.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// The playing song's, or 0, for the Settings window.
+static SONG_COLOUR: AtomicU32 = AtomicU32::new(0);
 
 /// Leaves a message for the window, from any thread.
 fn post(message: u32, w: usize, l: isize) {
@@ -155,6 +161,8 @@ enum Heard {
     Buttons(Option<Vec<Span>>),
     /// What was listened to is in the files: the day so far, and which songs have no cover. Or it couldn't be.
     Saved(std::result::Result<(Today, Vec<String>), Unsaved>),
+    /// The cover of the day's artist from the file of that name, and what's behind the open clock.
+    Artist(String, Square, Vec<u32>),
     /// A song's cover is now in that file.
     CoverKept(String, String),
     /// Something that the shelf can take is over the island, or left it again.
@@ -166,6 +174,8 @@ enum Heard {
     Screenshot(PathBuf, Square),
     /// What was copied, for the shelf.
     Clips(Vec<Clip>),
+    /// A song's cover in full, as its title's player gave it.
+    FullCover(Vec<u16>, Vec<u8>),
 }
 
 struct App {
@@ -195,6 +205,8 @@ struct App {
     weather: Option<Weather>,
     outside: Option<Outside>,
     view: Option<View>,
+    /// The same behind the open clock, on days without music.
+    card_view: Option<View>,
     /// Tells answers for this town from late ones for another.
     weather_id: u64,
     weather_at: Option<Instant>,
@@ -282,6 +294,9 @@ struct App {
     told_of: Option<Version>,
     /// A device that just connected, and its battery if that was known.
     connected: Option<(String, Option<u8>)>,
+    full: Full,
+    /// Whether the full-screen player's program is there.
+    has_player: bool,
 }
 
 /// The lookup of the current song's lyrics.
@@ -399,7 +414,7 @@ fn main() -> Result<()> {
         window,
         canvas,
         screen: Screen::read(),
-        motion: Motion::new(settings.idle, profile.quick),
+        motion: Motion::new(dock::resting(settings.edge, settings.idle, false).0, profile.quick),
         place: Place::default(),
         shown: Default::default(),
         taskbar: Taskbar::default(),
@@ -413,6 +428,7 @@ fn main() -> Result<()> {
         weather: None,
         outside: None,
         view: None,
+        card_view: None,
         weather_id: 0,
         weather_at: None,
         view_at: None,
@@ -476,6 +492,8 @@ fn main() -> Result<()> {
         install_at: None,
         told_of: None,
         connected: None,
+        full: Full::default(),
+        has_player: full::installed(),
         settings,
         profile,
     };
@@ -504,6 +522,11 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
     // SAFETY: Windows calls this with a live window on the thread that made it.
     unsafe {
         match message {
+            WM_MEASUREITEM | WM_DRAWITEM => {
+                if let Some(done) = menu::answer(window, message, l) {
+                    return done;
+                }
+            }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 post(WM_REFIT, 0, 0);
                 post(WM_FRONT, 1, 0);
@@ -520,6 +543,7 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             }
             WM_TRAY if [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(l.0 as u32)) => post(WM_MENU, 0, 0),
             _ if message == TASKBAR_CREATED.load(Ordering::Relaxed) => post(WM_TASKBAR, 0, 0),
+            WM_COLOUR => return LRESULT(SONG_COLOUR.load(Ordering::Relaxed) as isize),
             WM_CLIPBOARDUPDATE => post(WM_COPIED, 0, 0),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(window, message, w, l),
@@ -580,6 +604,9 @@ impl App {
             while let Ok(heard) = self.heard.try_recv() {
                 self.hear(heard);
             }
+            self.follow_full(Instant::now());
+            let cover = self.playing.as_ref().and_then(|p| p.song.cover.as_ref());
+            SONG_COLOUR.store(cover.map_or(0, |c| c.colour), Ordering::Relaxed);
 
             let now = Instant::now();
             // All turns at once, as a touchpad sends many small ones.
@@ -772,16 +799,22 @@ impl App {
                 self.keeper.count_at,
                 self.keeper.save_at,
                 self.copied_at,
+                self.full.look_at,
             ];
             let next_second = self.timer.next(ticks_now()).map_or(u32::MAX, |left| (left / 10_000) as u32 + 1);
             let next_minute = next_minute.min(next_second);
             let wait = next.into_iter().map(until).fold(next_minute, u32::min).min(if demo.is_some() { 50 } else { u32::MAX });
             // The card's time and lyrics go on even when its bars stand still.
             let plays = self.playing.as_ref().is_some_and(|p| p.song.timeline.playing);
-            let wait = if plays && self.motion.shape == Surface::MusicCard { wait.min(200) } else { wait };
-            let folder = self.parked.screenshots.as_ref().map(|s| [s.changed]);
-            // SAFETY: the handle is live; wakes for it, for any message or when the time is up.
-            let woken = unsafe { MsgWaitForMultipleObjectsEx(folder.as_ref().map(|f| &f[..]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            let wait = match self.motion.shape {
+                Surface::MusicCard if plays => wait.min(200),
+                Surface::LineMusic if plays => wait.min(1000),
+                _ => wait,
+            };
+            let folder = self.parked.screenshots.as_ref().map(|s| s.changed);
+            let handles: Vec<_> = folder.into_iter().chain(self.full.handle()).collect();
+            // SAFETY: the handles are live; wakes for them, for any message or when the time is up.
+            let woken = unsafe { MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
             if folder.is_some() && woken == WAIT_OBJECT_0 {
                 self.new_screenshots();
             }
@@ -858,6 +891,7 @@ impl App {
             }
             WM_SETTINGS if !demo => self.apply(files::settings()),
             WM_COPIED => self.something_copied(),
+            WM_PLAYER => self.hear_full(message.wParam.0, message.lParam.0),
             WM_SAVE => self.history_wanted(message.wParam.0 == 1),
             WM_UPDATE => self.hear_update(Version::unpack(message.wParam.0)),
             WM_TASKBAR => {
@@ -928,6 +962,8 @@ impl App {
             self.install_at = None;
         }
         self.watch();
+        self.full.look_at = None;
+        self.expect_away(Duration::ZERO);
         self.dirty = true;
         self.hide_or_return();
     }
@@ -957,7 +993,12 @@ impl App {
                 // Another size of it, once the player's own is back.
                 self.search.at = Some(Instant::now() + Duration::from_millis(500));
             }
+            let rescaled = canvas.scale != self.canvas.scale;
             self.canvas = canvas;
+            if rescaled {
+                self.keeper.artist = None; // read again below, as sharp as the screen now
+                self.read_artist();
+            }
             let _ = self.orders.send(Order::Scale(self.canvas.scale));
         }
         self.screen = Screen::read();
@@ -1018,7 +1059,7 @@ impl App {
                 _ => TimerShows::Counting,
             },
             music: self.music,
-            idle_look: self.settings.idle,
+            idle_look: self.resting().0,
             music_look: self.settings.music,
         });
         let shape = self.dock(shape);
@@ -1054,12 +1095,14 @@ impl App {
             }
             Heard::Buttons(buttons) => self.hear_buttons(buttons),
             Heard::Saved(saved) => self.hear_saved(saved),
+            Heard::Artist(name, cover, behind) => self.hear_artist(name, cover, behind),
             Heard::CoverKept(song, name) => self.cover_kept(song, name),
             Heard::DraggedOver(over) => self.dragged_over(over),
             Heard::Dropped(what) => self.hear_dropped(what),
             Heard::Thumbnail(file, picture) => self.hear_thumbnail(file, picture),
             Heard::Screenshot(file, picture) => self.hear_screenshot(file, picture),
             Heard::Clips(all) => self.hear_clips(all),
+            Heard::FullCover(title, file) => self.hear_full_cover(&title, &file),
             Heard::Batteries(batteries) => {
                 for battery in &batteries {
                     if self.warnings.due(battery) {
@@ -1338,7 +1381,7 @@ impl App {
 
     /// Another app is full screen, or none, or its rule changed.
     fn hide_or_return(&mut self) {
-        self.hidden_for_app = self.front.app().is_some_and(|app| self.settings.hides_for(app));
+        self.hidden_for_app = self.full.shows() || self.front.app().is_some_and(|app| self.settings.hides_for(app));
         // When the island can't appear, Windows shows its own pop-up.
         TAKE_KEYS.store(self.settings.take_volume_keys && !self.hidden_for_app, Ordering::Relaxed);
         if self.hidden_for_app {
@@ -1372,6 +1415,7 @@ impl App {
             (None, None) => {}
         }
         self.follow_song();
+        self.expect_away(Duration::ZERO);
         self.count(Instant::now());
         self.reshape();
     }
@@ -1408,7 +1452,7 @@ impl App {
     fn second_passed(&mut self) -> bool {
         let Some(playing) = &self.playing else { return false };
         let second = playing.song.timeline.at(ticks_now()) / SECOND;
-        self.motion.shape == Surface::MusicCard && std::mem::replace(&mut self.second, second) != second
+        matches!(self.motion.shape, Surface::MusicCard | Surface::LineMusic) && std::mem::replace(&mut self.second, second) != second
     }
 
     /// Where a mouse message happened on an open card or a notice, in its units.
@@ -1454,6 +1498,11 @@ impl App {
             self.lyrics.as_ref().filter(|_| inside)?;
             self.stage.line_under(y - LYRICS.1).map(Control::Line)
         };
+        // Beside the title, above what makes room for the lyrics.
+        let (middle, down, size) = FULL_BUTTON;
+        if self.can_fill() && (x - middle).hypot(y - down) <= size / 2.0 {
+            return Some(Control::Full);
+        }
         control_at(x, controls_y).or_else(line)
     }
 
@@ -1514,6 +1563,7 @@ impl App {
         match pressed.filter(|_| pressed == over) {
             Some(Control::Timer(button)) => return self.press_timer(button),
             Some(Control::Shelf(part)) => return self.press_shelf(part),
+            Some(Control::Full) => return self.open_full(Kind::Player),
             Some(Control::Notice) => {
                 let opens = self.notice.as_ref().map_or(Opens::Nothing, |n| n.notice.opens);
                 self.end_notice();
@@ -1538,11 +1588,7 @@ impl App {
         if let Some(to) = playing.seeking.take().or(line) {
             // SAFETY: undoes the capture above, if there is one.
             let _ = unsafe { ReleaseCapture() };
-            let line = &mut playing.song.timeline;
-            // Shown there at once; the player confirms a moment later.
-            (line.position, line.updated) = ((to * line.duration as f64) as i64, ticks_now());
-            let _ = self.orders.send(Order::Press(Control::Seek(to)));
-            self.dirty = true;
+            self.seek(to);
             // The pointer may have left during the drag. If so, this says it at once.
             self.track();
         } else if let Some(control) = pressed.filter(|_| pressed == over)
@@ -1572,7 +1618,7 @@ impl App {
                 let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
                 // Windows may not say that the pointer left it.
                 (self.inside, self.hovering, self.tracking, self.hover_change) = (false, false, false, None);
-                (self.held_at, self.view_at) = (None, None);
+                (self.held_at, self.view_at, self.view, self.card_view) = (None, None, None, None);
                 self.set_hot(None);
             }
             return;
@@ -1610,7 +1656,11 @@ impl App {
                 })
             }
             playing => {
-                let today = if self.motion.opacity(Surface::ClockCard) > 0.0 { self.listened_today() } else { vec![] };
+                let (mut today, mut artist) = (vec![], (vec![], vec![]));
+                if self.motion.behind() * self.motion.behind_card() > 0.003 {
+                    (today, artist) = (self.listened_today(), self.artist_today());
+                }
+                let sky = self.card_view.as_ref().map(|view| Behind { view, artist: None });
                 let scene = Scene {
                     motion: &self.motion,
                     clock: &self.clock,
@@ -1627,7 +1677,9 @@ impl App {
                     stretch,
                     weather: self.outside.as_ref(),
                     today: &today,
-                    in_clock: self.settings.clock_weather,
+                    behind: self.keeper.behind(&artist.0, &artist.1).or(sky),
+                    in_clock: self.resting().1,
+                    can_fill: self.can_fill(),
                     shelf: self.settings.shelf.then(|| self.parked.view(self.settings.keep_clips)),
                 };
                 surfaces::draw(&mut self.canvas, scene, self.view.as_mut());
@@ -1640,7 +1692,7 @@ impl App {
         let place = POINT { x: left as i32, y: top as i32 };
         let size = SIZE {
             cx: ((at.0 + w).ceil() as i32).clamp(1, self.canvas.width),
-            cy: ((at.1 + h).ceil() as i32).clamp(1, self.canvas.height),
+            cy: ((at.1 + h + surfaces::room_below(self.motion.shape) * scale).ceil() as i32).clamp(1, self.canvas.height),
         };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -1709,86 +1761,81 @@ impl App {
             Settings,
             Shelf,
             Clipboard,
+            Fill(Kind),
             Quit,
         }
-        // Each item's number is its place here, counting from 1.
+        // Each row's number is its choice's place here, counting from 1.
         let mut choices = vec![];
-        let mut add = |menu: HMENU, name: &str, ticked: bool, choice: Choice| {
+        let mut row = |icon: &'static str, name: &str, ticked: bool, choice: Choice| {
             choices.push(choice);
-            let flags = if ticked { MF_CHECKED } else { MF_STRING };
-            // SAFETY: the menu is live, and copies the name.
-            unsafe { AppendMenuW(menu, flags, choices.len(), &HSTRING::from(name)) }
+            Row { id: choices.len(), icon, name: name.into(), ticked, ..Row::default() }
         };
-        let mut pointer = POINT::default();
-        // SAFETY: the menus are live until destroyed here, the inner one with the outer, and every
-        // pointer outlives its call.
-        let chosen = unsafe {
-            let menu = CreatePopupMenu()?;
-            let line = || AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            for (name, look) in [
-                ("Tiny clock", Surface::TinyClock),
-                ("Clock", Surface::Clock),
-                ("Circle", Surface::Circle),
-                ("Hide when idle", Surface::Hidden),
-            ] {
-                add(menu, name, look == self.settings.idle, Choice::Change(Change::Idle(look)))?;
+        let mut rows = vec![];
+        if self.can_fill() {
+            rows.push(row("\u{E740}", "Full screen", false, Choice::Fill(Kind::Player)));
+            rows.push(row("\u{E7F4}", "Screensaver now", false, Choice::Fill(Kind::ScreensaverNow)));
+        }
+        if self.lyrics.is_some() {
+            let now = self.search.nudge;
+            let timing = vec![
+                row("\u{E892}", "Half a second earlier", false, Choice::Nudge(now - 0.5)),
+                row("\u{E893}", "Half a second later", false, Choice::Nudge(now + 0.5)),
+                row("\u{E777}", "As they were found", now == 0.0, Choice::Nudge(0.0)),
+            ];
+            let hint = if now == 0.0 { String::new() } else { format!("{now:+.1} s") };
+            rows.push(Row { hint, ..Row::opens("\u{E895}", "Lyrics timing", timing) });
+        }
+        if !rows.is_empty() {
+            rows.push(Row::default());
+        }
+        let weather = self.settings.clock_weather;
+        let looks = [
+            ("Tiny clock", Surface::TinyClock, false),
+            ("Clock", Surface::Clock, false),
+            ("Clock and weather", Surface::Clock, true),
+            ("Circle", Surface::Circle, false),
+            ("Hide", Surface::Hidden, false),
+        ];
+        let looks = looks.map(|(name, look, with_weather)| {
+            let change = if with_weather { Change::Set("IdleMode", "ClockWeather".into()) } else { Change::Idle(look) };
+            row("", name, look == self.settings.idle && with_weather == weather, Choice::Change(change))
+        });
+        rows.push(Row::opens("\u{E121}", "When idle", looks.into()));
+        if self.settings.batteries {
+            let mut all = vec![];
+            for battery in &self.batteries {
+                all.push(Row { hint: format!("{}%", battery.percent), ..row("", &battery.name, false, Choice::Nothing) });
             }
-            line()?;
-            let hides = self.settings.hide_in_fullscreen;
-            add(menu, "Hide in full-screen apps", hides, Choice::Change(Change::HideInFullscreen(!hides)))?;
-            if let Some(app) = self.front.app().filter(|app| !app.is_empty()) {
-                let rules = CreatePopupMenu()?;
-                let names = ["Use default", "Always hide the island", "Always show the island"];
-                for (rule, name) in Rule::ALL.into_iter().zip(names) {
-                    let choice = Choice::Change(Change::Rule(app.to_string(), rule));
-                    add(rules, name, rule == self.settings.rule_for(app), choice)?;
-                }
-                let name = HSTRING::from(format!("When {app} is full screen"));
-                AppendMenuW(menu, MF_POPUP, rules.0 as usize, &name)?;
+            if self.batteries.is_empty() {
+                all.push(Row { name: "No battery levels found".into(), ..Row::default() });
             }
-            if self.settings.batteries {
-                let devices = CreatePopupMenu()?;
-                for battery in &self.batteries {
-                    // An "&" would underline the letter after it.
-                    let name = battery.name.replace('&', "&&");
-                    add(devices, &format!("{name}\t{}%", battery.percent), false, Choice::Nothing)?;
-                }
-                if self.batteries.is_empty() {
-                    AppendMenuW(devices, MF_GRAYED, 0, w!("No battery levels found"))?;
-                }
-                AppendMenuW(devices, MF_SEPARATOR, 0, None)?;
-                add(devices, "Check again", false, Choice::ReadBatteries)?;
-                AppendMenuW(menu, MF_POPUP, devices.0 as usize, w!("Devices"))?;
-            }
-            if self.lyrics.is_some() {
-                let timing = CreatePopupMenu()?;
-                let now = self.search.nudge;
-                add(timing, "Half a second earlier", false, Choice::Nudge(now - 0.5))?;
-                add(timing, "Half a second later", false, Choice::Nudge(now + 0.5))?;
-                add(timing, "As they were found", now == 0.0, Choice::Nudge(0.0))?;
-                let name = if now == 0.0 { "Lyrics timing".into() } else { format!("Lyrics timing\t{now:+.1} s") };
-                AppendMenuW(menu, MF_POPUP, timing.0 as usize, &HSTRING::from(name))?;
-            }
-            let starts = starts_at_sign_in();
-            add(menu, "Start when you sign in", starts, Choice::StartAtSignIn(!starts))?;
-            line()?;
-            if self.settings.shelf {
-                add(menu, "File shelf", false, Choice::Shelf)?;
-            }
-            if self.settings.keep_clips {
-                add(menu, "Clipboard history", false, Choice::Clipboard)?;
-            }
-            add(menu, "Settings", false, Choice::Settings)?;
-            add(menu, "Quit", false, Choice::Quit)?;
-            // This fails while the lock screen is up, which is no reason to quit.
-            let _ = GetCursorPos(&mut pointer);
-            // Without this, clicking elsewhere wouldn't close the menu.
-            let _ = SetForegroundWindow(self.window);
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, pointer.x, pointer.y, None, self.window, None).0;
-            let _ = DestroyMenu(menu);
-            chosen
-        };
-        match usize::try_from(chosen - 1).ok().filter(|&i| i < choices.len()).map(|i| choices.swap_remove(i)) {
+            all.push(Row::default());
+            all.push(row("\u{E72C}", "Check again", false, Choice::ReadBatteries));
+            rows.push(Row::opens("\u{E83F}", "Device batteries", all));
+        }
+        rows.push(Row::default());
+        let hides = self.settings.hide_in_fullscreen;
+        rows.push(row("\u{ED1A}", "Hide in full-screen apps", hides, Choice::Change(Change::HideInFullscreen(!hides))));
+        if let Some(app) = self.front.app().filter(|app| !app.is_empty()) {
+            let names = ["Use default", "Always hide the island", "Always show the island"];
+            let rules = Rule::ALL.into_iter().zip(names).map(|(rule, name)| {
+                row("", name, rule == self.settings.rule_for(app), Choice::Change(Change::Rule(app.to_string(), rule)))
+            });
+            rows.push(Row::opens("\u{E737}", format!("When {app} is full screen"), rules.collect()));
+        }
+        let starts = starts_at_sign_in();
+        rows.push(row("\u{E77B}", "Start when you sign in", starts, Choice::StartAtSignIn(!starts)));
+        rows.push(Row::default());
+        if self.settings.shelf {
+            rows.push(row("\u{E8B7}", "File shelf", false, Choice::Shelf));
+        }
+        if self.settings.keep_clips {
+            rows.push(row("\u{E8C8}", "Clipboard history", false, Choice::Clipboard));
+        }
+        rows.push(row("\u{E713}", "Settings", false, Choice::Settings));
+        rows.push(row("\u{E7E8}", "Quit", false, Choice::Quit));
+        let chosen = menu::show(self.window, &rows)?;
+        match chosen.checked_sub(1).filter(|&i| i < choices.len()).map(|i| choices.swap_remove(i)) {
             // SAFETY: this thread made the window.
             Some(Choice::Quit) => return unsafe { DestroyWindow(self.window) },
             Some(Choice::StartAtSignIn(on)) => start_at_sign_in(on),
@@ -1807,6 +1854,11 @@ impl App {
             }
             Some(Choice::Clipboard) => run_settings(&["--page", CLIPBOARD]),
             Some(Choice::ReadBatteries) => devices::read_batteries(&self.hears),
+            Some(Choice::Fill(kind)) => {
+                self.back_to_work();
+                self.open_full(kind);
+                return Ok(());
+            }
             Some(Choice::Nothing) | None => {}
         }
         self.back_to_work();

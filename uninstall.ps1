@@ -8,7 +8,7 @@ $InstallDir = Join-Path $env:LOCALAPPDATA "RustedIslet"
 $Shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Rusted Islet.lnk"
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 # Only what the installer and updater put there.
-$Files = "rustedislet.exe", "rustedislet-settings.exe", "islet.ico"
+$Files = "rustedislet.exe", "rustedislet-settings.exe", "rustedislet-player.exe", "islet.ico"
 $Files += $Files | ForEach-Object { "$_.old" }
 $Files += "failed.txt"
 
@@ -21,7 +21,7 @@ function Uninstall-RustedIslet {
         return
     }
 
-    $running = Get-Process "rustedislet", "rustedislet-settings" -ErrorAction SilentlyContinue |
+    $running = Get-Process "rustedislet", "rustedislet-settings", "rustedislet-player" -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -and (Split-Path $_.Path) -eq $InstallDir }
     if ($running) {
         $running | Stop-Process -Force

@@ -3,6 +3,7 @@
 
 use crate::draw::canvas::Picture;
 use crate::draw::shelf::{Card, PICTURE, ShelfView, Tile, two_lines};
+use crate::menu::{self, Row};
 use crate::watch::files::{self as moving, Dropped, Screenshots, TAKES};
 use crate::watch::media::Square;
 use crate::watch::notices::Notice;
@@ -21,9 +22,8 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread::Builder;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result};
 
 /// How long it stays after the pointer left, or without it ever coming.
@@ -411,7 +411,7 @@ impl App {
         match part {
             Part::File(i) | Part::RemoveFile(i) => {
                 let Some(path) = self.parked.shelf.items.get(i).map(|i| i.path.clone()) else { return Ok(false) };
-                match popup(self.window, &["Open", "Show in folder", "Remove from the shelf"])? {
+                match popup(self.window, [("\u{E8E5}", "Open"), ("\u{E838}", "Show in folder"), ("\u{E711}", "Remove from the shelf")])? {
                     1 => self.press_shelf(Part::File(i)),
                     // Explorer reads the quotes itself, and no file has one in its name.
                     2 => _ = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn(),
@@ -421,8 +421,8 @@ impl App {
             }
             Part::Clip(i) => {
                 let Some(clip) = self.parked.clips.get(i).cloned() else { return Ok(false) };
-                let pin = if clip.pinned { "Unpin" } else { "Pin" };
-                match popup(self.window, &["Copy", pin, "Remove"])? {
+                let pin = if clip.pinned { ("\u{E77A}", "Unpin") } else { ("\u{E718}", "Pin") };
+                match popup(self.window, [("\u{E8C8}", "Copy"), pin, ("\u{E711}", "Remove")])? {
                     1 => self.press_shelf(Part::Clip(i)),
                     2 => self.change_clips(move |all| all.iter_mut().filter(|c| c.text == clip.text).for_each(|c| c.pinned = !clip.pinned)),
                     3 => self.change_clips(move |all| all.retain(|c| c.text != clip.text)),
@@ -436,20 +436,11 @@ impl App {
     }
 }
 
-/// Shows a small menu at the pointer. Returns which was chosen, from 1.
-fn popup(window: HWND, names: &[&str]) -> Result<i32> {
-    let mut pointer = POINT::default();
-    // SAFETY: the menu is live until destroyed here, and copies the names.
-    unsafe {
-        let menu = CreatePopupMenu()?;
-        for (i, name) in names.iter().enumerate() {
-            AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(*name))?;
-        }
-        let _ = GetCursorPos(&mut pointer);
-        // Without this, clicking elsewhere wouldn't close the menu.
-        let _ = SetForegroundWindow(window);
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, pointer.x, pointer.y, None, window, None).0;
-        let _ = DestroyMenu(menu);
-        Ok(chosen)
-    }
+/// Shows a small menu of icons and names at the pointer. Returns which was chosen, from 1.
+fn popup(window: HWND, names: [(&'static str, &str); 3]) -> Result<usize> {
+    let mut id = 0;
+    menu::show(window, &names.map(|(icon, name)| {
+        id += 1;
+        Row { id, icon, name: name.into(), ..Row::default() }
+    }))
 }

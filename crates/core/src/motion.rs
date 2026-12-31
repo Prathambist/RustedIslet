@@ -16,6 +16,8 @@ pub struct Motion {
     /// The same two, for when a card next opens.
     wanted: (f64, f64),
     fades: [Spring; Surface::ALL.len()],
+    behind: Spring,
+    behind_card: Spring,
     from: (f64, f64),
 }
 
@@ -31,6 +33,8 @@ impl Motion {
             timer_room: Spring::new(0.0, 1.0, 1.0),
             wanted: (0.0, 0.0),
             fades: Surface::ALL.map(|s| Spring::new(f64::from(s == shape), 0.2, 1.0)),
+            behind: Spring::new(f64::from(has_picture(shape)), 0.2, 1.0),
+            behind_card: Spring::new(f64::from(shape == Surface::ClockCard), 0.3, 1.0),
             from: (width, height),
         }
     }
@@ -64,6 +68,15 @@ impl Motion {
             let arriving = surface == to;
             fade.target = f64::from(arriving);
             fade.configure(if !arriving { 0.1 } else if to.is_card() { 0.3 } else { 0.2 }, 1.0);
+        }
+        self.behind.target = f64::from(has_picture(to));
+        // Any other shape leaves the picture as it is while it fades out.
+        if has_picture(to) {
+            self.behind_card.target = f64::from(to == Surface::ClockCard);
+            // Nothing shows yet, so there's no picture to turn from.
+            if self.behind.value < 0.003 {
+                self.behind_card.snap(self.behind_card.target);
+            }
         }
     }
 
@@ -112,7 +125,10 @@ impl Motion {
     }
 
     pub fn moving(&self) -> bool {
-        [&self.width, &self.height, &self.room, &self.timer_room].into_iter().chain(&self.fades).any(|s| !s.settled())
+        [&self.width, &self.height, &self.room, &self.timer_room, &self.behind, &self.behind_card]
+            .into_iter()
+            .chain(&self.fades)
+            .any(|s| !s.settled())
     }
 
     /// How much of a shape's content shows, from 0 to 1.
@@ -121,8 +137,20 @@ impl Motion {
         if surface == self.shape { fade * self.reveal() } else { fade }
     }
 
+    /// How much the pictures behind the clock show, from 0 to 1: all of the time between the pill and the open card.
+    pub fn behind(&self) -> f64 {
+        self.behind.value.clamp(0.0, 1.0)
+    }
+
+    /// How far that has turned from the pill's picture (0) into the card's (1).
+    pub fn behind_card(&self) -> f64 {
+        self.behind_card.value.clamp(0.0, 1.0)
+    }
+
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [&mut self.width, &mut self.height, &mut self.room, &mut self.timer_room].into_iter().chain(&mut self.fades)
+        [&mut self.width, &mut self.height, &mut self.room, &mut self.timer_room, &mut self.behind, &mut self.behind_card]
+            .into_iter()
+            .chain(&mut self.fades)
     }
 
     /// 0 while the shape has far to go, 1 near the end.
@@ -136,6 +164,11 @@ impl Motion {
         let t = ((progress - 0.45) / 0.45).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
+}
+
+/// Whether a shape has a picture behind its clock.
+fn has_picture(shape: Surface) -> bool {
+    matches!(shape, Surface::Clock | Surface::ClockCard)
 }
 
 /// A capsule when small, opening into a rounded card.
@@ -227,5 +260,49 @@ mod tests {
         assert!(!motion.moving());
         assert_eq!((motion.width.value, motion.height.value), (400.0, 150.0));
         assert_eq!((motion.opacity(Surface::ClockCard), motion.opacity(Surface::Clock)), (1.0, 0.0));
+    }
+
+    #[test]
+    fn the_picture_stays_between_the_pill_and_the_card() {
+        let mut motion = Motion::new(Surface::Clock, 0.85);
+        assert_eq!((motion.behind(), motion.behind_card()), (1.0, 0.0));
+        // Opens, turns back midway, then opens and closes fully.
+        for (to, frames) in [(Surface::ClockCard, 6), (Surface::Clock, 6), (Surface::ClockCard, 120), (Surface::Clock, 120)] {
+            let before = motion.behind_card();
+            motion.change(to, true);
+            assert_eq!(motion.behind_card(), before);
+            for _ in 0..frames {
+                run(&mut motion, 1);
+                assert_eq!(motion.behind(), 1.0);
+            }
+            if frames == 6 {
+                assert!(motion.behind_card() > 0.0 && motion.behind_card() < 1.0);
+            } else {
+                assert!(!motion.moving());
+                assert_eq!(motion.behind_card(), f64::from(to == Surface::ClockCard));
+            }
+        }
+    }
+
+    #[test]
+    fn the_picture_only_turns_while_it_shows() {
+        let mut motion = Motion::new(Surface::Music, 0.85);
+        assert_eq!(motion.behind(), 0.0);
+        motion.change(Surface::ClockCard, false);
+        assert_eq!((motion.behind(), motion.behind_card()), (0.0, 1.0));
+        run(&mut motion, 120);
+        assert!(!motion.moving());
+        assert_eq!(motion.behind(), 1.0);
+        // The card's picture fades out as it is, and is still there to turn from if the pill comes soon.
+        motion.change(Surface::Music, true);
+        run(&mut motion, 4);
+        assert!(motion.behind() > 0.0 && motion.behind() < 1.0);
+        motion.change(Surface::Clock, true);
+        assert_eq!(motion.behind_card(), 1.0);
+        motion.change(Surface::Music, true);
+        motion.finish();
+        assert_eq!(motion.behind(), 0.0);
+        motion.change(Surface::ClockCard, true);
+        assert_eq!(motion.behind_card(), 1.0);
     }
 }

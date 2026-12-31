@@ -27,10 +27,10 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, PWSTR, Result};
 
-/// Sizes of the cover, in units: in the pill and on the card.
-pub const COVERS: [f64; 2] = [24.0, 56.0];
+/// Sizes of the cover, in units: in the pill, on the card and in the tiny pill.
+pub const COVERS: [f64; 3] = [24.0, 56.0, 16.0];
 /// Their rounded corners.
-const CORNERS: [f64; 2] = [7.0, 13.0];
+const CORNERS: [f64; 3] = [7.0, 13.0, 8.0];
 /// How often to ask for a cover that isn't there.
 const COVER_TRIES: u32 = 6;
 
@@ -59,15 +59,17 @@ pub struct Song {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cover {
     /// One for each of `COVERS`: its size in pixels, and the pixels.
-    pub pictures: [(usize, Vec<u32>); 2],
+    pub pictures: [(usize, Vec<u32>); 3],
     pub colour: u32,
     pub square: bool,
+    /// The picture file of a cover looked up on the web, for the full screen; empty for a player's own.
+    pub file: Vec<u8>,
 }
 
 #[cfg(test)]
 impl Cover {
-    pub fn test(pictures: [(usize, Vec<u32>); 2], colour: u32) -> Self {
-        Self { pictures, colour, square: true }
+    pub fn test(pictures: [(usize, Vec<u32>); 3], colour: u32) -> Self {
+        Self { pictures, colour, square: true, file: vec![] }
     }
 }
 
@@ -79,6 +81,9 @@ pub enum Order {
     Press(Control),
     /// Writes the player's own cover to that file, if it still plays that title, and then says so.
     KeepCover { title: Vec<u16>, file: PathBuf, done: Box<dyn FnOnce() + Send> },
+    /// Gives the player's own cover file, as the player gave it, if it still plays that title and
+    /// has a cover. Says nothing otherwise.
+    FullCover { title: Vec<u16>, done: Box<dyn FnOnce(Vec<u8>) + Send> },
     /// From the players: some came or went, one plays something else, or it paused or moved.
     Players,
     Properties,
@@ -177,6 +182,13 @@ impl Watcher {
                         let properties = self.properties.as_ref().filter(|p| p.Title().is_ok_and(|t| t[..] == title[..]));
                         if properties.is_some_and(|p| keep_cover(p, &file).is_ok_and(|kept| kept)) {
                             done();
+                        }
+                    }
+                    Order::FullCover { title, done } => {
+                        // `Song::title` is what's asked with, and that's tidied from the player's.
+                        let properties = self.properties.as_ref().filter(|p| self.cover.is_some() && title_of(p) == title);
+                        if let Some(file) = properties.and_then(|p| cover_file(p).ok().flatten()) {
+                            done(file);
                         }
                     }
                     Order::Scale(scale) => (self.scale, properties_changed) = (scale, true),
@@ -318,12 +330,6 @@ impl Watcher {
         let time = session.GetTimelineProperties().ok();
         let time = time.as_ref();
         let start = time.map_or(0, |t| ticks(t.StartTime()));
-        let or = |text: Result<HSTRING>, other: &str| {
-            let text = text.unwrap_or_default();
-            let text = if text.to_string_lossy().trim().is_empty() { HSTRING::from(other) } else { text };
-            // Longer than fits, and never more than one line.
-            text.iter().take(200).map(|&c| if c < 32 { 32 } else { c }).collect()
-        };
         let song = Song {
             process: identify(&player.app).2.to_string(),
             album: properties.AlbumTitle().unwrap_or_default().to_string_lossy().chars().take(200).collect(),
@@ -332,8 +338,8 @@ impl Watcher {
             site: self.site,
             is_song: self.is_song,
             from_browser: player.tab.is_some(),
-            title: or(properties.Title(), "Unknown track"),
-            artist: or(properties.Artist(), identify(&player.app).1),
+            title: title_of(properties),
+            artist: tidy(properties.Artist(), identify(&player.app).1),
             cover: self.cover.clone(),
             timeline: Timeline {
                 playing: info.PlaybackStatus() == Ok(Status::Playing),
@@ -371,7 +377,7 @@ impl Watcher {
                 session.TryChangePlaybackPositionAsync(to)?
             }
             // A line is sent as the place it stands for, and the others aren't the player's.
-            Control::Line(_) | Control::Timer(_) | Control::Shelf(_) | Control::Notice => return Ok(()),
+            Control::Line(_) | Control::Timer(_) | Control::Shelf(_) | Control::Notice | Control::Full => return Ok(()),
         };
         Ok(())
     }
@@ -417,6 +423,47 @@ fn learn(tab: &mut Tab, now: Instant, playing: bool, session: &Session, properti
     tab.learn(now, playing, &what, || read_cover(properties, 1.0).ok().flatten().map(|c| c.square));
 }
 
+fn title_of(properties: &Properties) -> Vec<u16> {
+    tidy(properties.Title(), "Unknown track")
+}
+
+/// The player's text as shown, or `other` if there's none.
+fn tidy(text: Result<HSTRING>, other: &str) -> Vec<u16> {
+    let text = text.unwrap_or_default();
+    let text = if text.to_string_lossy().trim().is_empty() { HSTRING::from(other) } else { text };
+    // Longer than fits, and never more than one line.
+    text.iter().take(200).map(|&c| if c < 32 { 32 } else { c }).collect()
+}
+
+/// The cover's file as the player gave it, `None` if it's empty or too large.
+fn cover_file(properties: &Properties) -> Result<Option<Vec<u8>>> {
+    let stream = properties.Thumbnail()?.OpenReadAsync()?.join()?;
+    let size = stream.Size()?;
+    // SAFETY: COM is ready on this thread, and the stream is live.
+    Ok(bytes_of(&unsafe { CreateStreamOverRandomAccessStream(&stream) }?, size))
+}
+
+/// A stream's first `size` bytes, if that's 1 to 20 MB and they're all there.
+fn bytes_of(stream: &IStream, size: u64) -> Option<Vec<u8>> {
+    // The player says the size, so it's checked before any memory is taken.
+    if size == 0 || size > 20 << 20 {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let rest = &mut bytes[filled..];
+        let mut read = 0;
+        // SAFETY: `rest` is that long, and `read` is live.
+        let done = unsafe { stream.Read(rest.as_mut_ptr().cast(), rest.len() as u32, Some(&mut read)) };
+        if done.is_err() || read == 0 {
+            return None;
+        }
+        filled += read as usize;
+    }
+    Some(bytes)
+}
+
 /// `None` if there isn't one, or it's only a browser's logo.
 fn read_cover(properties: &Properties, scale: f64) -> Result<Option<Cover>> {
     Ok(shrink(&properties.Thumbnail()?, COVERS, scale)?.and_then(|shrunk| cover_of(shrunk, scale)))
@@ -429,7 +476,7 @@ pub fn cover_from(file: &[u8], scale: f64) -> Option<Cover> {
     cover_of(shrink_stream(&stream, COVERS, scale).ok()??, scale)
 }
 
-fn cover_of((width, height, mut pictures): (u32, u32, [Square; 2]), scale: f64) -> Option<Cover> {
+fn cover_of((width, height, mut pictures): (u32, u32, [Square; 3]), scale: f64) -> Option<Cover> {
     let (size, large) = &pictures[1];
     if cover::looks_like_icon(width, height, large, *size) {
         return None;
@@ -438,7 +485,7 @@ fn cover_of((width, height, mut pictures): (u32, u32, [Square; 2]), scale: f64) 
     for ((size, pixels), radius) in pictures.iter_mut().zip(CORNERS) {
         cover::round_corners(pixels, *size, radius * scale);
     }
-    Some(Cover { pictures, colour, square: cover::is_square(width, height) })
+    Some(Cover { pictures, colour, square: cover::is_square(width, height), file: vec![] })
 }
 
 /// A square picture's size in pixels, and the pixels.
@@ -602,4 +649,28 @@ pub fn program_of(id: u32) -> Option<String> {
     }
     let path = String::from_utf16_lossy(&path[..length as usize]);
     Some(std::path::Path::new(&path).file_stem()?.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cover_file_is_read_whole_and_never_too_large() {
+        // SAFETY: Windows copies the bytes.
+        let stream = || unsafe { SHCreateMemStream(Some(b"a picture")) }.unwrap();
+        assert_eq!(bytes_of(&stream(), 9).as_deref(), Some(&b"a picture"[..]));
+        assert_eq!(bytes_of(&stream(), 0), None);
+        assert_eq!(bytes_of(&stream(), 10), None);
+        assert_eq!(bytes_of(&stream(), u64::MAX), None);
+        assert_eq!(bytes_of(&stream(), (20 << 20) + 1), None);
+    }
+
+    #[test]
+    fn titles_are_one_line_and_never_empty() {
+        let tidy = |text: &str| String::from_utf16_lossy(&tidy(Ok(HSTRING::from(text)), "other"));
+        assert_eq!(tidy("a\nb"), "a b");
+        assert_eq!(tidy("  "), "other");
+        assert_eq!(tidy(&"x".repeat(300)).len(), 200);
+    }
 }

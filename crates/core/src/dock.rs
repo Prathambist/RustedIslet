@@ -55,8 +55,11 @@ fn looks(look: Surface) -> &'static [Surface] {
     use Surface::*;
     match look {
         Music => &[Music, SmallMusic],
-        SmallMusic => &[SmallMusic],
-        Clock => &[Clock, TinyClock, Circle],
+        // A bare line would be lost between the buttons.
+        SmallMusic | LineMusic => &[SmallMusic],
+        DiscMusic => &[DiscMusic],
+        TinyMusic => &[TinyMusic],
+        Clock => &[Clock, SmallClock],
         TinyClock => &[TinyClock, Circle],
         Timer => &[Timer, Circle],
         Circle => &[Circle],
@@ -67,6 +70,12 @@ fn looks(look: Surface) -> &'static [Surface] {
 /// Whether it stays in the taskbar, and doesn't come out above it.
 pub fn rests(look: Surface) -> bool {
     !looks(look).is_empty()
+}
+
+/// The look while nothing plays, and whether its clock has the weather. In the taskbar that's always the
+/// clock with the weather, unless it hides.
+pub fn resting(edge: Edge, idle: Surface, weather: bool) -> (Surface, bool) {
+    if edge == Edge::Taskbar && idle != Surface::Hidden { (Surface::Clock, true) } else { (idle, weather) }
 }
 
 /// The free part of the taskbar nearest to `x`, the largest look that fits there, and where its middle
@@ -257,13 +266,28 @@ mod tests {
         // A full taskbar.
         let full = |gap: f64, look| fit(look, 900.0, &[(0.0, 900.0), (900.0 + gap, 1920.0)], bar, 1.0).map(|f| f.0);
         assert_eq!(full(260.0, Surface::Clock), Some(Surface::Clock));
-        assert_eq!(full(130.0, Surface::Clock), Some(Surface::TinyClock));
-        assert_eq!(full(60.0, Surface::Clock), Some(Surface::Circle));
+        assert_eq!(full(130.0, Surface::Clock), Some(Surface::SmallClock));
+        assert_eq!(full(124.0, Surface::Clock), Some(Surface::SmallClock));
+        assert_eq!(full(123.0, Surface::Clock), None);
+        assert_eq!(full(60.0, Surface::Clock), None);
         assert_eq!(full(130.0, Surface::Music), Some(Surface::SmallMusic));
+        assert_eq!(full(130.0, Surface::LineMusic), Some(Surface::SmallMusic));
+        assert_eq!(full(100.0, Surface::TinyMusic), Some(Surface::TinyMusic));
+        assert_eq!(full(60.0, Surface::DiscMusic), Some(Surface::DiscMusic));
         assert_eq!((full(60.0, Surface::Music), full(20.0, Surface::Circle)), (None, None));
         // A low taskbar has no room for the high looks, and cards never go in it.
-        assert_eq!(fit(Surface::Clock, 400.0, &buttons, (1920.0, 32.0), 1.0).map(|f| f.0), Some(Surface::TinyClock));
+        assert_eq!(fit(Surface::Clock, 400.0, &buttons, (1920.0, 32.0), 1.0).map(|f| f.0), Some(Surface::SmallClock));
         assert_eq!(fit_at(Surface::MusicCard, 400.0), None);
+    }
+
+    #[test]
+    fn in_the_taskbar_it_rests_as_the_clock_with_the_weather() {
+        for idle in [Surface::Clock, Surface::TinyClock, Surface::Circle] {
+            assert_eq!(resting(Edge::Taskbar, idle, false), (Surface::Clock, true));
+            assert_eq!(resting(Edge::Top, idle, false), (idle, false));
+        }
+        assert_eq!(resting(Edge::Taskbar, Surface::Hidden, false), (Surface::Hidden, false));
+        assert_eq!(resting(Edge::Bottom, Surface::Clock, true), (Surface::Clock, true));
     }
 
     #[test]

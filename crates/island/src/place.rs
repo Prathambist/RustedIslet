@@ -1,6 +1,6 @@
 //! Puts the island where it belongs: on its edge, in the taskbar, or under the pointer that carries it.
 
-use crate::draw::surfaces::{Look, Outside, View};
+use crate::draw::surfaces::{BEHIND, Look, Outside, View};
 use crate::shelf::STAYS;
 use crate::watch::taskbar::is_light;
 use crate::{App, MARGIN, net, ticks_now};
@@ -25,6 +25,9 @@ const LOOK_AT_STRIP: Duration = Duration::from_secs(2);
 /// Opened from the taskbar, the card is above the pointer, so it waits for it to come, and after it left.
 const WAITS_FOR_POINTER: Duration = Duration::from_secs(4);
 const WAITS_AFTER: Duration = Duration::from_millis(800);
+
+/// How large the open clock's view of the weather is painted, in units.
+const CARD_CELL: f64 = 2.0;
 
 const WEATHER_EVERY: Duration = Duration::from_secs(15 * 60);
 const WEATHER_AGAIN: Duration = Duration::from_secs(3 * 60);
@@ -350,14 +353,48 @@ impl App {
         self.dirty = true;
     }
 
+    /// The look while nothing plays, and whether its clock has the weather.
+    pub fn resting(&self) -> (Surface, bool) {
+        dock::resting(self.settings.edge, self.settings.idle, self.settings.clock_weather)
+    }
+
     /// Paints the view of the weather if the clock shows it, and says when it's due again.
     pub fn paint_view(&mut self) {
-        let wanted = self.settings.scenes && self.profile.scenes && self.settings.clock_weather;
-        let shows = self.motion.opacity(Surface::Clock) > 0.003 && self.timer == Timer::Idle;
-        let Some(weather) = self.weather.filter(|_| wanted && shows) else {
-            (self.view, self.view_at) = (None, None);
+        self.view_at = None;
+        let moves = self.settings.scenes && self.profile.scenes;
+        // They come and go apart from the texts, and one blends into the other.
+        let (behind, card) = (self.motion.behind(), self.motion.behind_card());
+        let shows = behind > 0.003 && card < 0.997 && self.timer == Timer::Idle;
+        let Some(weather) = self.weather.filter(|_| self.settings.scenes) else {
+            (self.view, self.card_view) = (None, None);
             return;
         };
+        // Windows counts from 1601.
+        const SINCE_1601: f64 = 11_644_473_600.0;
+        let now = ticks_now() as f64 / SECOND as f64 - SINCE_1601;
+        let open = behind * card > 0.003;
+        if !open || self.shows_artist() || self.settings.performance == Performance::Low {
+            self.card_view = None;
+        } else if moves || self.card_view.is_none() {
+            // Larger cells than the pill's, or it would be too fine to see.
+            let scale = self.canvas.scale;
+            let size = (CARD_CELL * scale).round() / scale;
+            let (across, down) = ((BEHIND.0 / size).ceil() as usize, (BEHIND.1 / size).ceil() as usize);
+            let view = self.card_view.get_or_insert_with(|| View { cells: vec![], across, size });
+            (view.across, view.size) = (across, size);
+            view.cells.resize(across * down, 0);
+            paint_scene(&mut view.cells, across, &weather, now, (200.0 / size, 90.0 / size));
+        }
+        let pill = moves && shows && self.resting().1;
+        if self.card_view.is_some() && moves || pill {
+            // Rain and snow need it, but clouds, stars and waves are too slow to.
+            let pace = if falling(weather.code) == (0.0, 0.0) { 166 } else { 50 };
+            self.view_at = Self::animates().then(|| Instant::now() + Duration::from_millis(pace));
+        }
+        if !pill {
+            self.view = None;
+            return;
+        }
         // Each cell is a whole number of pixels, or some would be wider than others.
         let scale = self.canvas.scale;
         let size = scale.round().max(1.0) / scale;
@@ -366,12 +403,6 @@ impl App {
         let view = self.view.get_or_insert_with(|| View { cells: vec![], across, size });
         (view.across, view.size) = (across, size);
         view.cells.resize(across * down, 0);
-        // Windows counts from 1601.
-        const SINCE_1601: f64 = 11_644_473_600.0;
-        let now = ticks_now() as f64 / SECOND as f64 - SINCE_1601;
         paint_scene(&mut view.cells, across, &weather, now, (50.0 / size, 42.0 / size));
-        // Rain and snow need it, but clouds, stars and waves are too slow to.
-        let pace = if falling(weather.code) == (0.0, 0.0) { 166 } else { 50 };
-        self.view_at = Self::animates().then(|| Instant::now() + Duration::from_millis(pace));
     }
 }
