@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "island"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "islet-core",
  "islet-shared",
@@ -15,14 +15,14 @@ dependencies = [
 
 [[package]]
 name = "islet-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "islet-shared"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "islet-core",
  "windows",
@@ -42,7 +42,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "player"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "islet-core",
  "islet-shared",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "islet-core",
  "islet-shared",

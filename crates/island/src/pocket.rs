@@ -1194,14 +1194,14 @@ mod tests {
 
     const FRAME: Duration = Duration::from_millis(16);
 
-    /// Far off every screen, so nobody sees the tests' windows.
+    /// Far off every screen, so nobody sees the tests' windows. Not to the left or above, as it's kept from there.
     fn spot() -> Spot {
         let look = Look { theme: Theme::Midnight, docked: 0.0, on_light: false, lit: false, smooth: false };
         Spot {
             side: Side::Right,
             docked: false,
-            x: -19_000.0,
-            y: -19_000.0,
+            x: 19_000.0,
+            y: 19_000.0,
             size: 38.0,
             touches: None,
             unit: 1.0,
@@ -1212,7 +1212,7 @@ mod tests {
             out: true,
             shows: true,
             look,
-            screen: (-18_000.0, 0.0),
+            screen: (20_000.0, 20_000.0),
         }
     }
 

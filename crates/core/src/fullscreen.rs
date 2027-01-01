@@ -12,7 +12,8 @@ pub struct Edges {
 #[derive(Clone, Copy)]
 pub struct Front {
     pub window: Edges,
-    pub captioned: bool,
+    /// It has a title bar, or edges to drag, as apps have that draw their own title bar.
+    pub framed: bool,
     pub maximised: bool,
     /// The same app was full screen a moment ago.
     pub was_fullscreen: bool,
@@ -30,9 +31,9 @@ pub fn looks_fullscreen(front: Front, screen: Edges, is_mode: impl Fn(i32, i32) 
         && w.bottom >= screen.bottom - SLACK;
     if covers {
         // An ordinary maximised window covers it too, when the taskbar hides itself.
-        return !(front.maximised && front.captioned);
+        return !(front.maximised && front.framed);
     }
-    !front.captioned
+    !front.framed
         && (front.was_fullscreen
             || (w.left, w.top) == (screen.left, screen.top) && is_mode(w.right - w.left, w.bottom - w.top))
 }
@@ -41,10 +42,10 @@ pub fn looks_fullscreen(front: Front, screen: Edges, is_mode: impl Fn(i32, i32) 
 mod tests {
     use super::*;
 
-    fn looks(place: (i32, i32), size: (i32, i32), captioned: bool, maximised: bool, was_fullscreen: bool) -> bool {
+    fn looks(place: (i32, i32), size: (i32, i32), framed: bool, maximised: bool, was_fullscreen: bool) -> bool {
         let window = Edges { left: place.0, top: place.1, right: place.0 + size.0, bottom: place.1 + size.1 };
         let screen = Edges { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let front = Front { window, captioned, maximised, was_fullscreen };
+        let front = Front { window, framed, maximised, was_fullscreen };
         looks_fullscreen(front, screen, |w, h| [(1280, 960), (1280, 720)].contains(&(w, h)))
     }
 

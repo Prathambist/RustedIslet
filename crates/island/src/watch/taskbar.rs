@@ -22,8 +22,9 @@ const READ_AFTER: Duration = Duration::from_millis(700);
 /// Its slide is over when it hasn't moved for this long.
 const SETTLES: Duration = Duration::from_millis(100);
 
-/// Windows puts the taskbar above everything while one of these is open.
-const OVER_ALL: [&str; 5] = ["StartMenuExperienceHost", "SearchHost", "SearchApp", "ShellExperienceHost", "ShellHost"];
+/// Windows puts the taskbar above everything while one of these is open: Start and the search. It doesn't for
+/// the lists on its buttons, the calendar or quick settings.
+const OVER_ALL: [&str; 3] = ["StartMenuExperienceHost", "SearchHost", "SearchApp"];
 
 /// The window being followed, for `on_event`.
 static FOLLOWED: AtomicIsize = AtomicIsize::new(0);
@@ -102,6 +103,24 @@ impl Taskbar {
             at = above;
         }
         false
+    }
+
+    /// Makes that window belong to the taskbar, or to none. Windows keeps it in front of its owner, so a click
+    /// on the taskbar doesn't cover it for a moment.
+    ///
+    /// Start and the search lift the taskbar, and what belongs to it, above everything. Windows then denies there's
+    /// an owner, and a window whose owner is set meanwhile stays up there for good, so it's left alone.
+    // shortcut: it also stays up there if Explorer crashes with Start open, until the island starts again.
+    pub fn own(&self, window: HWND, on: bool) {
+        let owner = if on { self.window } else { HWND::default() };
+        // SAFETY: only this thread's own windows are given. An owner that's gone is refused, and nothing changes.
+        unsafe {
+            let has = HWND(GetWindowLongPtrW(window, GWLP_HWNDPARENT) as _);
+            let lifted = !has.is_invalid() && GetWindow(window, GW_OWNER).is_err();
+            if has != owner && !lifted {
+                SetWindowLongPtrW(window, GWLP_HWNDPARENT, owner.0 as isize);
+            }
+        }
     }
 
     /// Reads the buttons soon. Not while it slides, as answering would make it stutter.

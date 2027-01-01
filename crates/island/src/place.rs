@@ -166,6 +166,7 @@ impl App {
         let in_it = (edge == Edge::Taskbar).then(Instant::now);
         (self.strip_at, self.taskbar.read_at) = (in_it, in_it);
         self.find_smooth();
+        self.keep_in_front();
     }
 
     /// Looks for the taskbar and its buttons anew, as what was known of them may be old.
@@ -358,10 +359,15 @@ impl App {
         self.keep_in_front();
     }
 
-    /// The taskbar comes in front of the island when it's used.
+    /// The taskbar comes in front of the island when it's used, unless the island belongs to it.
     fn keep_in_front(&self) {
-        let covered = [self.window].into_iter().chain(self.pocket.windows()).filter(|&w| self.taskbar.covers(w));
-        covered.for_each(raise);
+        let belongs = self.settings.edge == Edge::Taskbar && !self.among;
+        for window in [self.window].into_iter().chain(self.pocket.windows()) {
+            self.taskbar.own(window, belongs);
+            if self.taskbar.covers(window) {
+                raise(window);
+            }
+        }
     }
 
     // ---------- From the taskbar, a click opens the card ----------
@@ -618,9 +624,9 @@ impl App {
     }
 }
 
-/// Brings a window in front of everything, where it is.
+/// Brings a window in front of everything, where it is, and leaves the taskbar where that is.
 fn raise(window: HWND) {
-    let how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     // SAFETY: only this thread's own windows are given.
     let _ = unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, how) };
 }

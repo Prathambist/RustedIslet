@@ -95,6 +95,11 @@ impl Front {
                 "Windows.UI.Core.CoreWindow",
                 "XamlExplorerHostIslandWindow",
             ];
+            // Apps made of a web page, like WhatsApp, can have it in a window of its own as large as the screen,
+            // which comes in front once it has the keyboard. It says it never does.
+            if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 {
+                return NOTHING;
+            }
             // The island is on the main screen, so the others don't matter.
             let screen = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
             if shell.contains(&class.as_str()) || MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != screen {
@@ -105,17 +110,18 @@ impl Front {
             if !GetMonitorInfoW(screen, &mut info).as_bool() || GetWindowRect(window, &mut place).is_err() {
                 return NOTHING;
             }
-            let captioned = GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+            let style = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32);
+            let framed = style.contains(WS_CAPTION) || style.contains(WS_THICKFRAME);
             let was_fullscreen = self.app.as_ref().is_some_and(|a| a.0 == id);
             let maximised = IsZoomed(window).as_bool();
-            let front = Window { window: edges(place), captioned, maximised, was_fullscreen };
+            let front = Window { window: edges(place), framed, maximised, was_fullscreen };
             if looks_fullscreen(front, edges(info.rcMonitor), is_screen_mode) {
                 return (Some(id), false);
             }
             // Games that take the whole screen for themselves, and presentations.
             let state = SHQueryUserNotificationState();
             let taken = state.is_ok_and(|s| [QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s));
-            (taken.then_some(id), was_fullscreen && captioned)
+            (taken.then_some(id), was_fullscreen && framed)
         }
     }
 
