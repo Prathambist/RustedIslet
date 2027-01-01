@@ -1,8 +1,7 @@
 //! Rusted Islet's full-screen player and screensaver, a program of its own so its graphics memory goes
 //! when it closes. The island starts it, sends it the song, and does what its buttons ask.
 //!
-//! `rustedislet-player.exe <player|saver|now> <island's window> <x> <y>`: `now` is the screensaver asked
-//! for by hand, and `x` and `y` are where on the screen the island is.
+//! `rustedislet-player.exe <player|saver|now> <island's window>`: `now` is the screensaver asked for by hand.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -109,7 +108,6 @@ struct Run {
     player: bool,
     grace: Duration,
     island: HWND,
-    origin: (f64, f64),
 }
 
 fn arguments() -> Option<Run> {
@@ -121,8 +119,7 @@ fn arguments() -> Option<Run> {
         _ => return None,
     };
     let island = HWND(given.next()?.parse::<isize>().ok()? as *mut _);
-    let mut place = || given.next()?.parse::<f64>().ok().filter(|p| p.is_finite());
-    Some(Run { player, grace, island, origin: (place()?, place()?) })
+    Some(Run { player, grace, island })
 }
 
 fn show(run: Run) -> Result<()> {
@@ -140,8 +137,7 @@ fn show(run: Run) -> Result<()> {
     // SAFETY: `window` is live and this thread's.
     let scale = f64::from(unsafe { GetDpiForWindow(window) }) / 96.0;
     let size = (size.0.max(1) as u32, size.1.max(1) as u32);
-    let origin = (run.origin.0.clamp(0.0, size.0.into()), run.origin.1.clamp(0.0, size.1.into()));
-    let setup = Setup { size, scale, origin, player: run.player, style };
+    let setup = Setup { size, scale, player: run.player, style };
     let mut app = App {
         window,
         island: run.island,

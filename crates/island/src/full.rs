@@ -77,9 +77,7 @@ impl App {
             Kind::Screensaver => "saver",
             Kind::ScreensaverNow => "now",
         };
-        let (left, top, width, height) = self.shown;
-        let (x, y) = (left + width / 2.0, top + height / 2.0);
-        let given = [name.to_string(), (self.window.0 as isize).to_string(), x.to_string(), y.to_string()];
+        let given = [name.to_string(), (self.window.0 as isize).to_string()];
         let Ok(program) = Command::new(program).args(given).spawn() else { return };
         if kind == Kind::Player {
             // SAFETY: only a permission. Without it the player still shows, but Esc wouldn't reach it.

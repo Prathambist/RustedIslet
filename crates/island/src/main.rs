@@ -28,7 +28,7 @@ use draw::{canvas, surfaces};
 use islet_core::alerts::{Battery, Change as News, LastNews, Warnings};
 use islet_core::bars::{BARS, follow};
 use full::{Full, Kind};
-use islet_core::card::{Control, FULL_BUTTON, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, seek_at, timer_at};
+use islet_core::card::{Control, FULL_BUTTON, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, pill_control_at, seek_at, timer_at};
 use islet_core::clips::Clip;
 use islet_core::clock::{Clock, Now};
 use islet_core::dock::{self, Edge, Place, Span};
@@ -64,7 +64,7 @@ use watch::files::Dropped;
 use watch::front::Front;
 use watch::media::{Cover, Order, Song, Square};
 use watch::notices::{A_MOMENT, Notice, Notices, Opens, Wanted as WantedNotices, hide_popup, quiet};
-use watch::smooth::{Smooth, WM_SMOOTH};
+use watch::smooth::{Smooth, WM_SMOOTH, shows_levels};
 use watch::sound::Ears;
 use watch::taskbar::Taskbar;
 use watch::volume::{Speakers, TAKE_KEYS};
@@ -892,7 +892,7 @@ impl App {
             WM_MOUSEWHEEL => self.turned += f32::from((message.wParam.0 >> 16) as i16) / 120.0,
             WM_VOLUME => {
                 let (level, muted) = (f32::from_bits(message.wParam.0 as u32), message.lParam.0 != 0);
-                if self.speakers.as_mut().is_some_and(|s| s.changed(level, muted)) && self.settings.show_volume {
+                if self.speakers.as_mut().is_some_and(|s| s.changed(level, muted)) && self.settings.show_volume && !shows_levels() {
                     self.level.volume(level.into(), muted);
                     self.show_level(LEVEL_SHOWS);
                 }
@@ -914,7 +914,7 @@ impl App {
             WM_BRIGHTNESS => {
                 // The first is only how bright it already is.
                 let before = self.brightness.replace(message.wParam.0);
-                if before.is_some_and(|b| b != message.wParam.0) && self.settings.show_volume {
+                if before.is_some_and(|b| b != message.wParam.0) && self.settings.show_volume && !shows_levels() {
                     self.level.brightness(message.wParam.0 as f64 / 100.0);
                     self.show_level(LEVEL_SHOWS);
                 }
@@ -1506,13 +1506,16 @@ impl App {
         matches!(self.motion.shape, Surface::MusicCard | Surface::LineMusic) && std::mem::replace(&mut self.second, second) != second
     }
 
-    /// Where a mouse message happened on an open card or a notice, in its units.
+    /// Where a mouse message happened on an open card, a notice or the pill with buttons, in its units.
     fn on_card(&self, place: LPARAM) -> Option<(f64, f64)> {
         let shape = self.motion.shape;
-        if !shape.is_card() && shape != Surface::Notice {
+        let on_pill = shape == Surface::MusicControls;
+        if !shape.is_card() && shape != Surface::Notice && !on_pill {
             return None;
         }
-        let part = |shift: u32| f64::from((place.0 >> shift) as i16) / self.canvas.scale;
+        // Among Smooth's pills it has their size.
+        let scale = if on_pill { self.shown_scale() } else { self.canvas.scale };
+        let part = |shift: u32| f64::from((place.0 >> shift) as i16) / scale;
         let (w, h) = self.motion.size_of(shape);
         let lower = if self.place.from_bottom { self.motion.height.value - h } else { 0.0 };
         Some((part(0) - (self.motion.width.value - w) / 2.0, part(16) - lower))
@@ -1524,6 +1527,10 @@ impl App {
         let shape = self.motion.shape;
         if shape == Surface::Notice {
             return Some(Control::Notice);
+        }
+        if shape == Surface::MusicControls {
+            // A timer takes their place.
+            return pill_control_at(x).filter(|_| self.timer == Timer::Idle);
         }
         if shape == Surface::Shelf {
             return self.shelf_under(x, y);
@@ -1605,7 +1612,7 @@ impl App {
         }
         // Without one, the press began elsewhere or ended an alert.
         let clicked = self.held_at.take().is_some();
-        if clicked && self.docked.is_some() {
+        if clicked && self.docked.is_some() && self.pressed.is_none() {
             return self.open_from_taskbar();
         }
         self.release_draggable();

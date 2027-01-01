@@ -301,6 +301,18 @@ Each step ends with something you can run. Don't start the next until its check 
 
 **The song's cover behind its card (31 December 2026):** with Album tint, the open music card is filled with the cover, blurred, darkened and a little more colourful. It's made once for each cover, 48 pixels wide, on the thread that reads covers, and fades in as the card opens. The pill keeps the tint, as the owner asked, and so does a song without a cover.
 
+**Volume and brightness with Smooth (1 January 2027):** both showed a bar. While Smooth runs, the island leaves the volume keys and both bars to it. Turning the wheel over the island still shows the volume there.
+
+**Buttons in the taskbar (1 January 2027):** in the taskbar, the music pill (`MusicControls`) has back, play or pause, and next where the song's name is elsewhere. A timer takes their place, and the small pill, for a fuller taskbar, has no room for them. Only for the Pill look. Clicked on a hidden desktop with a stand-in for Smooth and a silent song: pause and play reached the player, and the cover still opened the card. **Not checked:** back and next with a real player, and beside Windows' own taskbar.
+
+**App icons on notices (1 January 2027):** Windows has a logo only for apps from its store, so Discord showed a speech bubble. The island now takes the icon from Windows' list of apps (`shell:AppsFolder`), and for Discord, WhatsApp and Messenger in a browser uses Islet's logos (`assets`). Looked at with the apps on this PC; not yet with a real message.
+
+**Installer (1 January 2027):** it has Islet's look, and asks the running island to close before it insists. If the new one closes by itself within 3 seconds, it shows why. Tested in folders and keys of its own: new, over a running one, a wrong signature, without a connection, a build that crashes, and uninstalling.
+
+**Opening the full-screen player (1 January 2027):** it only fades now, in 0.3 seconds and out in 0.2, without growing out of the island.
+
+**Crash with a song's cover (1 January 2027):** since 0.3.0 the island closed as soon as it found a song with a cover, with the size on Large at 125%, 175% or 225%, on Small at 100%, 150%, 200% and up, or at some custom scalings. The tiny pill's cover was rounded down to a little less than its own two corners, and `round_corners` stopped the program. A corner is now at most half the picture. Seen in the released 0.4.0, and gone in a new build.
+
 **What was just copied (31 December 2026):** after a copy or a screenshot, a button pops up right or left of the island, wherever there's room, or just above it in a full taskbar. A click opens a small window with two tabs: screenshots, or copied texts with a search. Two minutes after the last one it's gone. Both are windows of the island, not a program of their own, and only the open tab's things are in memory. They move with Smooth's numbers (`pop.rs`). **Measured** on a hidden desktop with stand-ins for Smooth and Windows' taskbar, and at the top and bottom: about 0.4 MB for the button and 3 MB while the window is open, no processor time at rest, and no window or GDI object left after 10 rounds. The first search has Windows load its keyboard input, up to 3 MB and 45 GDI objects that stay but don't grow. **Not checked:** typing in the search, dragging a screenshot off and copying a text with a real mouse and keyboard, and beside the real bar.
 
 **Pictures behind the clock (31 December 2026):** a cat by the fire with a kitten, or two dogs in a meadow, in place of the coast (`ClockPicture`: `Cat` or `Dog`, on the Weather page). The weather and the time of day are in both. See `pets.rs`; `cargo test -p islet-core pets_sheet -- --ignored` saves them all.

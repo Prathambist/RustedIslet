@@ -54,7 +54,7 @@ pub fn group(mut buttons: Vec<Span>) -> Vec<Span> {
 fn looks(look: Surface) -> &'static [Surface] {
     use Surface::*;
     match look {
-        Music => &[Music, SmallMusic],
+        Music | MusicControls => &[MusicControls, SmallMusic],
         // A bare line would be lost between the buttons.
         SmallMusic | LineMusic => &[SmallMusic],
         DiscMusic => &[DiscMusic],
@@ -260,9 +260,9 @@ mod tests {
         assert_eq!(buttons, [(0.0, 120.0), (700.0, 1200.0), (1700.0, 1910.0)]);
         let fit_at = |look, x| fit(look, x, &buttons, bar, 1.0);
         // On a free place it stays there; over the apps it goes beside them.
-        assert_eq!(fit_at(Surface::Music, 400.0), Some((Surface::Music, 400.0)));
-        assert_eq!(fit_at(Surface::Music, 730.0), Some((Surface::Music, 700.0 - 6.0 - 118.0)));
-        assert_eq!(fit_at(Surface::Music, 1919.0), Some((Surface::Music, 1700.0 - 6.0 - 118.0)));
+        assert_eq!(fit_at(Surface::Music, 400.0), Some((Surface::MusicControls, 400.0)));
+        assert_eq!(fit_at(Surface::Music, 730.0), Some((Surface::MusicControls, 700.0 - 6.0 - 118.0)));
+        assert_eq!(fit_at(Surface::Music, 1919.0), Some((Surface::MusicControls, 1700.0 - 6.0 - 118.0)));
         // A full taskbar.
         let full = |gap: f64, look| fit(look, 900.0, &[(0.0, 900.0), (900.0 + gap, 1920.0)], bar, 1.0).map(|f| f.0);
         assert_eq!(full(260.0, Surface::Clock), Some(Surface::Clock));
@@ -270,6 +270,8 @@ mod tests {
         assert_eq!(full(124.0, Surface::Clock), Some(Surface::SmallClock));
         assert_eq!(full(123.0, Surface::Clock), None);
         assert_eq!(full(60.0, Surface::Clock), None);
+        assert_eq!(full(248.0, Surface::Music), Some(Surface::MusicControls));
+        assert_eq!(full(247.0, Surface::Music), Some(Surface::SmallMusic));
         assert_eq!(full(130.0, Surface::Music), Some(Surface::SmallMusic));
         assert_eq!(full(130.0, Surface::LineMusic), Some(Surface::SmallMusic));
         assert_eq!(full(100.0, Surface::TinyMusic), Some(Surface::TinyMusic));

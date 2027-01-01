@@ -4,7 +4,7 @@
 
 A Dynamic Island for Windows, written in Rust. It's a rewrite of [Islet](https://github.com/Prathambist/Islet) that uses far less memory: the island takes about 6 to 12 MB, without touching the graphics card.
 
-![The island opening into the weather, a song with its lyrics, the volume and a message](docs/preview.gif)
+![The island opening into the day's artist, a song with its lyrics, the volume, a message, a cat by the fire, and the last screenshots and copied texts](docs/preview.gif)
 
 [docs/ISLET-RUST.md](docs/ISLET-RUST.md) has the plan, what's done so far and what isn't.
 
@@ -26,11 +26,11 @@ irm https://raw.githubusercontent.com/Prathambist/RustedIslet/main/uninstall.ps1
 
 - **Music:** the song, its cover, controls, moving bars and synced lyrics.
 - **Clock:** a tiny clock, a clock with the date or the weather, or a circle.
-- **Volume and brightness:** in the island instead of Windows' own pop-up.
-- **Notifications:** they come out of the island, and wait during Do Not Disturb.
+- **Volume and brightness:** in the island instead of Windows' own pop-up. While Smooth runs, it shows them instead.
+- **Notifications:** they come out of the island with the app's own icon, and wait during Do Not Disturb.
 - **Timer:** set it from the open card.
 - **Wireless devices:** connecting, disconnecting and low batteries.
-- **Place:** hold the island for a second until the screen dims, then drag it along the top, the bottom or into the taskbar. Or right-click it and choose Place. If [Smooth](https://github.com/fursonek/smooth) is your taskbar, the island sits among its pills and comes and goes with them.
+- **Place:** hold the island for a second until the screen dims, then drag it along the top, the bottom or into the taskbar. Or right-click it and choose Place. If [Smooth](https://github.com/fursonek/smooth) is your taskbar, the island sits among its pills and comes and goes with them. Where the taskbar has the room, the song has its buttons there instead of its name: back, play or pause, and next.
 - **Weather:** on the clock, with a small moving picture of it: a coast, a cat by the fire or dogs in a meadow.
 - **The open clock:** the artist you played most today behind it, or the weather.
 - **Listening stats:** what you played, by day, week, month or for all time, with Islet's history brought over.
@@ -91,3 +91,7 @@ This needs one thing set up once: a repository secret named `RELEASE_SIGNING_KEY
 2. Push a tag with that version, such as `v0.2.0`.
 
 GitHub then tests, builds, signs and publishes it (`.github/workflows/release.yml`). Installed copies find it within an hour.
+
+## Licence
+
+[MIT](LICENSE). The album cover in `docs/preview.gif` belongs to its owners and isn't covered by it. The Discord, WhatsApp and Messenger logos are trademarks of Discord Inc. and Meta Platforms, Inc., and only show which app a message came from.

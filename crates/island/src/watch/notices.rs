@@ -5,7 +5,8 @@
 //! then reads the list. Some get no pop-up, so the window also has it read now and then.
 //! https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/notification-listener
 
-use crate::watch::media::shrink;
+use crate::watch::files::app_icon;
+use crate::watch::media::{Square, shrink, shrink_stream};
 use crate::{Heard, WM_NEWS, WM_POPUP, post, ticks_now};
 use islet_core::alerts::{App, Battery, app_of, battery_icon};
 use islet_core::cover::round_corners;
@@ -23,6 +24,7 @@ use windows::UI::Notifications::Management::{
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 use windows::Win32::Foundation::{COLORREF, HWND, NTSTATUS};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, Result, w};
@@ -105,7 +107,7 @@ impl Notice {
         }
     }
 
-    fn new(name: &str, mut texts: Vec<String>, shows_message: bool, picture: impl FnOnce() -> Option<(usize, Vec<u32>)>) -> (App, Self) {
+    fn new(name: &str, mut texts: Vec<String>, shows_message: bool, picture: impl FnOnce(App, bool) -> Option<Square>) -> (App, Self) {
         let (app, from_browser) = app_of(name, &mut texts);
         let (colour, opens) = match (app, from_browser) {
             (App::Discord, false) => (0xFF58_65F2, Opens::This("discord://")),
@@ -130,8 +132,7 @@ impl Notice {
             _ => "New message",
         };
         let title = texts.first().map_or(name, |t| t.as_str());
-        // A chat in a browser would show the browser's picture.
-        let picture = if app != App::Other && from_browser { None } else { picture() };
+        let picture = picture(app, from_browser);
         (app, Self { app: line(name), title: line(title), message: line(message), picture, icon: 0xE8BD, colour, opens, file: None })
     }
 }
@@ -260,15 +261,38 @@ fn understand(one: &UserNotification, wanted: Wanted) -> Result<(App, Notice)> {
         }
     }
     // Some come from no app that Windows knows.
-    let app = one.AppInfo().and_then(|a| a.DisplayInfo());
+    let info = one.AppInfo();
+    let app = info.as_ref().map_err(|e| e.clone()).and_then(|a| a.DisplayInfo());
     let name = app.as_ref().ok().and_then(|a| a.DisplayName().ok()).unwrap_or_default().to_string_lossy();
-    let picture = || {
-        let logo = app.ok()?.GetLogo(Size { Width: 64.0, Height: 64.0 }).ok()?;
-        let [mut picture] = shrink(&logo.cast().ok()?, [BADGE.0], wanted.scale).ok()??.2;
+    let picture = |from: App, from_browser| {
+        // Windows only has the logo of apps from its store; the others have an icon.
+        let icon = || app_icon(&info.ok()?.AppUserModelId().ok()?.to_string_lossy(), (BADGE.0 * wanted.scale).round() as usize).ok();
+        let stores = || {
+            let logo = app.ok()?.GetLogo(Size { Width: 64.0, Height: 64.0 }).ok()?;
+            let [picture] = shrink(&logo.cast().ok()?, [BADGE.0], wanted.scale).ok()??.2;
+            Some(picture)
+        };
+        // A chat in a browser would show the browser's.
+        let own = if from != App::Other && from_browser { None } else { icon().or_else(stores) };
+        let mut picture = own.or_else(|| logo(from, wanted.scale))?;
         round_corners(&mut picture.1, picture.0, BADGE.1 * wanted.scale);
         Some(picture)
     };
     Ok(Notice::new(&name, texts, wanted.message, picture))
+}
+
+/// The chat's logo, for one without an app of its own on this PC.
+fn logo(app: App, scale: f64) -> Option<Square> {
+    let file: &[u8] = match app {
+        App::Discord => include_bytes!("../../assets/discord.png"),
+        App::WhatsApp => include_bytes!("../../assets/whatsapp.png"),
+        App::Messenger => include_bytes!("../../assets/messenger.png"),
+        App::Other => return None,
+    };
+    // SAFETY: Windows copies the bytes.
+    let stream = unsafe { SHCreateMemStream(Some(file)) }?;
+    let [picture] = shrink_stream(&stream, [BADGE.0], scale).ok()??.2;
+    Some(picture)
 }
 
 /// Pop-ups are always there, and only covered while there's nothing to say.
@@ -328,7 +352,7 @@ mod tests {
     fn a_notice_says_who_wrote_and_hides_the_message_if_asked() {
         let say = |name: &str, texts: &[&str], shows: bool| {
             let texts = texts.iter().map(|t| t.to_string()).collect();
-            let (_, n) = Notice::new(name, texts, shows, || Some((1, vec![0])));
+            let (_, n) = Notice::new(name, texts, shows, |app, from_browser| (app == App::Other || !from_browser).then(|| (1, vec![0])));
             let [app, title, message] = [n.app, n.title, n.message].map(|t| String::from_utf16(&t).unwrap());
             (app, title, message, n.picture.is_some(), n.opens)
         };
@@ -342,5 +366,29 @@ mod tests {
         );
         assert_eq!(say("", &["Update ready"], true), is("Windows", "Update ready", "New notification", true, Opens::This("ms-actioncenter:")));
         assert_eq!(say("Photos", &["x".repeat(5000).as_str()], true).1.len(), 200);
+    }
+
+    /// Saves them to look at, with the icons of what's installed: `cargo test -p island -- --ignored icons`.
+    #[test]
+    #[ignore = "looks for the apps on this PC"]
+    fn apps_show_their_own_icons() {
+        use crate::draw::canvas::{self, Canvas, Picture, Rect};
+        canvas::start().unwrap();
+        // SAFETY: the same kind of thread as the one that reads notifications, which ends with the test.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let ids = ["com.squirrel.Discord.Discord", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "Chrome", "Brave", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"];
+        let installed = ids.map(|id| app_icon(id, 88).ok());
+        let logos = [App::Discord, App::WhatsApp, App::Messenger].map(|app| Some(logo(app, 2.0).unwrap()));
+        let mut drawn = Canvas::new(480.0, 60.0, 2.0).unwrap();
+        drawn.fill(Rect { x: 0.0, y: 0.0, w: 480.0, h: 60.0 }, 0.0, 0xFF1C_1C1E, 1.0);
+        for (at, icon) in installed.into_iter().chain(logos).enumerate() {
+            let Some((size, mut pixels)) = icon else { continue };
+            assert_eq!(size, 88);
+            round_corners(&mut pixels, size, BADGE.1 * 2.0);
+            let area = Rect { x: 8.0 + at as f64 * 58.0, y: 8.0, w: 44.0, h: 44.0 };
+            drawn.picture(&Picture::new(size, pixels).unwrap(), area, 1.0);
+        }
+        drawn.save(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures/AppIcons.png")).unwrap();
+        assert!(app_icon("nobody.made.this", 88).is_err());
     }
 }

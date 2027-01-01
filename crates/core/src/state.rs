@@ -7,6 +7,8 @@ pub enum Surface {
     Clock,
     Circle,
     Music,
+    /// The same in the taskbar, with buttons instead of the title.
+    MusicControls,
     SmallMusic,
     DiscMusic,
     TinyMusic,
@@ -26,13 +28,14 @@ pub enum Surface {
 }
 
 impl Surface {
-    pub const ALL: [Surface; 18] = [
+    pub const ALL: [Surface; 19] = [
         Self::Hidden,
         Self::TinyClock,
         Self::SmallClock,
         Self::Clock,
         Self::Circle,
         Self::Music,
+        Self::MusicControls,
         Self::SmallMusic,
         Self::DiscMusic,
         Self::TinyMusic,
@@ -55,7 +58,7 @@ impl Surface {
             Surface::SmallClock => (112.0, 30.0),
             Surface::Clock => (210.0, 38.0),
             Surface::Circle | Surface::DiscMusic | Surface::LevelRing => (38.0, 38.0),
-            Surface::Music => (236.0, 38.0),
+            Surface::Music | Surface::MusicControls => (236.0, 38.0),
             Surface::SmallMusic | Surface::Timer => (112.0, 30.0),
             Surface::TinyMusic => (84.0, 24.0),
             Surface::LineMusic => (120.0, 10.0),
@@ -73,7 +76,7 @@ impl Surface {
     }
 
     pub fn has_bars(self) -> bool {
-        matches!(self, Surface::Music | Surface::SmallMusic | Surface::DiscMusic | Surface::TinyMusic | Surface::MusicCard)
+        matches!(self, Surface::Music | Surface::MusicControls | Surface::SmallMusic | Surface::DiscMusic | Surface::TinyMusic | Surface::MusicCard)
     }
 }
 

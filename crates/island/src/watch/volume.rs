@@ -2,6 +2,7 @@
 //! `VolumeController.cs`.
 
 use crate::watch::media::program_of;
+use crate::watch::smooth::shows_levels;
 use crate::{WM_KEY, WM_SPEAKERS, WM_VOLUME, post};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -206,7 +207,7 @@ extern "system" fn on_key(code: i32, what: WPARAM, key: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 && TAKE_KEYS.load(Ordering::Relaxed) {
             let key = (*(key.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16;
-            if [VK_VOLUME_MUTE.0, VK_VOLUME_DOWN.0, VK_VOLUME_UP.0].contains(&key) {
+            if [VK_VOLUME_MUTE.0, VK_VOLUME_DOWN.0, VK_VOLUME_UP.0].contains(&key) && !shows_levels() {
                 if [WM_KEYDOWN, WM_SYSKEYDOWN].contains(&(what.0 as u32)) {
                     post(WM_KEY, key.into(), 0);
                 }

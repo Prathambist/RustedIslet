@@ -94,7 +94,7 @@ pub const PAGES: &[Page] = &[
                         ("Glass", Is::Word(&["Glass"])),
                     ]),
                     choice("While music plays", "The island's shape when it isn't open. The smallest ones make way for a timer.", "MusicLook", 0, &[
-                        ("Pill with bars", Is::Word(&["Pill"])),
+                        ("Pill with song name", Is::Word(&["Pill"])),
                         ("Circle with bars", Is::Word(&["Disc"])),
                         ("Small pill", Is::Word(&["Small"])),
                         ("Tiny", Is::Word(&["Tiny"])),

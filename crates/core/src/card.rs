@@ -83,6 +83,15 @@ pub const BUTTONS: [(Control, f64, f64); 5] = [
 ];
 pub const BUTTONS_Y: f64 = 135.0;
 
+/// The same on the pill in the taskbar, between the cover and the bars, in the middle of its height.
+pub const PILL_BUTTONS: [(Control, f64, f64); 3] =
+    [(Control::Previous, 76.0, 30.0), (Control::PlayPause, 112.0, 30.0), (Control::Next, 148.0, 30.0)];
+
+/// The whole height counts there, as it's low.
+pub fn pill_control_at(x: f64) -> Option<Control> {
+    PILL_BUTTONS.iter().find(|b| (x - b.1).abs() <= b.2 / 2.0).map(|b| b.0)
+}
+
 /// The progress line's ends and middle.
 pub const LINE: (f64, f64) = (62.0, 338.0);
 pub const LINE_Y: f64 = 98.0;
@@ -106,6 +115,12 @@ pub fn seek_at(x: f64) -> Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pill_has_three_buttons_and_the_rest_opens_the_card() {
+        let at = [20.0, 76.0, 112.0, 148.0, 200.0].map(pill_control_at);
+        assert_eq!(at, [None, Some(Control::Previous), Some(Control::PlayPause), Some(Control::Next), None]);
+    }
 
     #[test]
     fn the_timers_buttons_fit_beside_each_other() {

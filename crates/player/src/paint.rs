@@ -75,8 +75,7 @@ pub struct Painter {
     edges: ID2D1LinearGradientBrush,
     pub places: Places,
     size: (f64, f64),
-    /// Where the island is, which it grows out of, and whether it's the player rather than the screensaver.
-    origin: (f64, f64),
+    /// Whether it's the player rather than the screensaver.
     pub player: bool,
     style: Style,
     face: Option<Face>,
@@ -98,7 +97,6 @@ pub struct Setup {
     pub size: (u32, u32),
     /// Pixels to Windows' units.
     pub scale: f64,
-    pub origin: (f64, f64),
     pub player: bool,
     pub style: Style,
 }
@@ -316,7 +314,6 @@ impl Painter {
                 edges,
                 places,
                 size: (w, h),
-                origin: setup.origin,
                 player: setup.player,
                 style: setup.style,
                 face: None,
@@ -466,34 +463,29 @@ impl Painter {
 
     /// Draws the next picture and shows it.
     pub fn paint(&mut self, motion: &Motion, now: &Now) -> Result<()> {
-        let (opacity, grown) = motion.opening();
-        let centre = Vector2 { x: self.origin.0 as f32, y: self.origin.1 as f32 };
-        let stage = Matrix3x2::scale_around(grown as f32, grown as f32, centre);
         // SAFETY: every object is live and this thread's, and everything is drawn between BeginDraw and EndDraw.
         let drawn = unsafe {
             self.dc.BeginDraw();
             // These have a target of their own, so they come before the picture itself.
             let lines = self.prepare_lines(motion, now);
             self.dc.SetTarget(&self.target);
-            self.dc.SetTransform(&stage);
             self.dc.Clear(Some(&D2D1_COLOR_F { a: 1.0, ..Default::default() }));
             let drawn = lines.and_then(|lines| {
-                self.backdrop(motion, &stage);
-                self.dc.SetTransform(&stage);
+                self.backdrop(motion);
                 self.column(motion, now);
-                self.lyrics(&lines, &stage)?;
-                self.dc.SetTransform(&stage);
-                self.controls(motion, now, &stage);
+                self.lyrics(&lines)?;
+                self.dc.SetTransform(&Matrix3x2::identity());
+                self.controls(motion, now);
                 Ok(())
             });
             let ended = self.dc.EndDraw(None, None);
             drawn.and(ended)
         };
         drawn?;
-        self.window.as_mut().map_or(Ok(()), |window| window.show(opacity))
+        self.window.as_mut().map_or(Ok(()), |window| window.show(motion.opening()))
     }
 
-    unsafe fn backdrop(&self, motion: &Motion, stage: &Matrix3x2) {
+    unsafe fn backdrop(&self, motion: &Motion) {
         let (w, h) = self.size;
         let all = rect(0.0, 0.0, w, h);
         let (scale, x, y) = motion.drift();
@@ -507,10 +499,10 @@ impl Painter {
         };
         // SAFETY: as above.
         unsafe {
-            self.dc.SetTransform(&(drift * *stage));
+            self.dc.SetTransform(&drift);
             draw(&self.face, 1.0);
             draw(&self.before, motion.before().0);
-            self.dc.SetTransform(stage);
+            self.dc.SetTransform(&Matrix3x2::identity());
             // Darker, tinted with the cover's own colour, and darkest in the corners.
             self.dc.FillRectangle(&all, self.fill(D2D1_COLOR_F { a: 170.0 / 255.0, ..Default::default() }));
             self.dc.FillRectangle(&all, self.fill(rgba(motion.tint(), 0.34)));
@@ -563,7 +555,7 @@ impl Painter {
         self.words(text, &self.fonts.times, place, rgba(WHITE, 0.6));
     }
 
-    unsafe fn controls(&self, motion: &Motion, now: &Now, stage: &Matrix3x2) {
+    unsafe fn controls(&self, motion: &Motion, now: &Now) {
         let (p, u, (w, h)) = (self.places, self.places.unit, self.size);
         if self.lines.is_empty() {
             let u = p.clock;
@@ -590,7 +582,7 @@ impl Painter {
             let radius = (across / 2.0) as f32;
             // SAFETY: the caller draws, with live objects.
             unsafe {
-                self.dc.SetTransform(&(Matrix3x2::scale_around(pressed as f32, pressed as f32, at(x, y)) * *stage));
+                self.dc.SetTransform(&Matrix3x2::scale_around(pressed as f32, pressed as f32, at(x, y)));
                 let round = D2D1_ELLIPSE { point: at(x, y), radiusX: radius, radiusY: radius };
                 self.dc.FillEllipse(&round, self.fill(rgba(WHITE, light * seen * 34.0 / 255.0)));
             }
@@ -684,7 +676,7 @@ impl Painter {
         }
     }
 
-    unsafe fn lyrics(&self, lines: &[Seen], stage: &Matrix3x2) -> Result<()> {
+    unsafe fn lyrics(&self, lines: &[Seen]) -> Result<()> {
         if lines.is_empty() {
             return Ok(());
         }
@@ -703,14 +695,14 @@ impl Painter {
             self.dc.PushLayer(&layer, None);
             let mut drawn = Ok(());
             for line in lines {
-                self.dc.SetTransform(stage);
+                self.dc.SetTransform(&Matrix3x2::identity());
                 if let Some(glow) = &line.glow {
                     // A tight one that makes the letters shine, and a wide soft one round them.
                     drawn = drawn.and(self.draw_blurred(glow, 22.0 * u / 3.0)).and(self.draw_blurred(glow, 5.0 * u / 3.0));
                 }
                 drawn = drawn.and(match &line.list {
                     Some(list) => self.draw_blurred(list, line.blur / 3.0),
-                    None => self.line_on(line, stage),
+                    None => self.line(line.i, line.y, line.level, line.share, line.now),
                 });
             }
             self.dc.PopLayer();
@@ -718,17 +710,10 @@ impl Painter {
         }
     }
 
-    fn line_on(&self, line: &Seen, stage: &Matrix3x2) -> Result<()> {
-        match line.share {
-            Some(share) if line.now => self.sweep(line.i, line.y, share, grey(line.level), Some((grey(line.level * UNSUNG), stage))),
-            _ => self.line(line.i, line.y, line.level, line.share, line.now),
-        }
-    }
-
     /// A line in one shade. One that's sung stays up where its words rose to.
     fn line(&self, i: usize, y: f64, level: f64, share: Option<f64>, now: bool) -> Result<()> {
         if let Some(share) = share.filter(|_| now) {
-            return self.sweep(i, y, share, grey(level), Some((grey(level * UNSUNG), &Matrix3x2::identity())));
+            return self.sweep(i, y, share, grey(level), Some(grey(level * UNSUNG)));
         }
         let up = if share.is_some() { 5.0 * self.places.unit } else { 0.0 };
         // SAFETY: called between BeginDraw and EndDraw, with live objects.
@@ -738,10 +723,9 @@ impl Painter {
 
     /// The line being sung, lit word by word. Each rises as it's sung, and swells a little on the way.
     /// Without a shade for what's still to come, only what's sung is drawn, for the glow.
-    fn sweep(&self, i: usize, y: f64, share: f64, lit: D2D1_COLOR_F, rest: Option<(D2D1_COLOR_F, &Matrix3x2)>) -> Result<()> {
+    fn sweep(&self, i: usize, y: f64, share: f64, lit: D2D1_COLOR_F, rest: Option<D2D1_COLOR_F>) -> Result<()> {
         let (line, x, u) = (&self.lines[i], self.places.lyrics.0, self.places.unit);
-        let stage = rest.map_or(Matrix3x2::identity(), |(_, stage)| *stage);
-        let dark = rest.map_or(D2D1_COLOR_F { a: 0.0, ..lit }, |(colour, _)| colour);
+        let dark = rest.unwrap_or(D2D1_COLOR_F { a: 0.0, ..lit });
         for piece in &line.pieces {
             let sung = ((share - piece.from) / (piece.to - piece.from).max(1e-6)).clamp(0.0, 1.0) as f32;
             if sung == 0.0 && rest.is_none() {
@@ -769,7 +753,7 @@ impl Painter {
                     let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { x: from, y: 0.0 }, endPoint: Vector2 { x: to, y: 0.0 } };
                     self.dc.CreateLinearGradientBrush(&ends, None, &gradient(&self.dc, &[stop(0.0, lit), stop(1.0, dark)])?)?.cast()?
                 };
-                self.dc.SetTransform(&(Matrix3x2::scale_around(grown, grown, foot) * Matrix3x2::translation(0.0, up) * stage));
+                self.dc.SetTransform(&(Matrix3x2::scale_around(grown, grown, foot) * Matrix3x2::translation(0.0, up)));
                 self.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 self.dc.DrawTextLayout(at(x, y), &line.layout, &brush, LETTERS);
                 self.dc.PopAxisAlignedClip();
@@ -862,7 +846,7 @@ mod tests {
 
     /// The player as it looks after everything has come to rest, saved to look at.
     fn picture(name: &str, size: (u32, u32), show: &Show, with_cover: bool, player: bool, style: Style) -> Vec<u32> {
-        let setup = Setup { size, scale: 1.0, origin: (f64::from(size.0) / 2.0, 20.0), player, style };
+        let setup = Setup { size, scale: 1.0, player, style };
         let mut painter = Painter::new(None, setup).unwrap();
         let file = cover::tests::bmp(600, 600, |x, y| {
             let sun = (x - 300).pow(2) + (y - 260).pow(2) < 130_i32.pow(2);

@@ -1,13 +1,15 @@
 //! Everything that moves in the player, worked out from the time that passed. Nothing here draws,
-//! so it can be tested. The times and speeds are Islet's.
+//! so it can be tested. The times and speeds are Islet's, but for opening and closing, which took longer there.
 
 use islet_core::cover::{NO_COVER, blend, tone_between};
 use islet_core::lyrics;
 use islet_core::playback::SECOND;
 use islet_core::show::{Show, lit};
 
-const OPENS: f64 = 1.1;
-const CLOSES: f64 = 0.4;
+const OPENS: f64 = 0.3;
+const CLOSES: f64 = 0.2;
+/// Reading the cover and the very first picture take a while, which mustn't skip the fade.
+const MOST_AT_ONCE: f64 = 1.0 / 30.0;
 const NEW_SONG: f64 = 1.4;
 const NEW_COVER: f64 = 0.6;
 /// A line is lit a little early, so it's there as the voice starts.
@@ -135,7 +137,7 @@ impl Motion {
         let mut moving = false;
         let dt_or_all = if self.calm { 1e3 } else { dt };
         let (to, takes) = if self.closing { (0.0, CLOSES) } else { (1.0, OPENS) };
-        moving |= walk(&mut self.open, to, dt_or_all / takes);
+        moving |= walk(&mut self.open, to, if self.calm { 1.0 } else { dt.min(MOST_AT_ONCE) / takes });
         moving |= walk(&mut self.backdrop_before, 0.0, dt_or_all / NEW_SONG);
         moving |= walk(&mut self.cover_before, 0.0, dt_or_all / NEW_COVER);
         let (to, takes) = if self.awake() { (1.0, 0.2) } else { (0.0, 0.6) };
@@ -189,9 +191,9 @@ impl Motion {
         self.closing && self.open == 0.0
     }
 
-    /// The whole picture's opacity, and how large it is.
-    pub fn opening(&self) -> (f64, f64) {
-        (smooth(self.open), 1.0 - 0.08 * (1.0 - self.open).powi(3))
+    /// The whole picture's opacity. It only fades, over the desktop.
+    pub fn opening(&self) -> f64 {
+        smooth(self.open)
     }
 
     /// How large the backdrop is, and its shift as a share of the screen.
@@ -249,9 +251,9 @@ mod tests {
     #[test]
     fn opens_scrolls_to_the_line_and_rests() {
         let mut motion = with_lines(false);
-        assert_eq!((motion.scroll, motion.opening().0), (470.0, 0.0));
+        assert_eq!((motion.scroll, motion.opening()), (470.0, 0.0));
         settle(&mut motion, &show(0));
-        assert_eq!((motion.scroll, motion.opening()), (470.0, (1.0, 1.0)));
+        assert_eq!((motion.scroll, motion.opening()), (470.0, 1.0));
         // Never past the line on its way.
         let next = show(10);
         while motion.step(1.0 / 60.0, &next, 0, 500.0) {
@@ -266,6 +268,7 @@ mod tests {
         let mut motion = with_lines(false);
         motion.step(5.0, &show(20), 0, 500.0);
         assert!((250.0..=470.0).contains(&motion.scroll), "{}", motion.scroll);
+        assert!(motion.opening() < 0.1, "the fade starts at its start");
     }
 
     #[test]
@@ -273,7 +276,7 @@ mod tests {
         let mut motion = with_lines(true);
         motion.new_cover(0xFFFF_0000, false);
         assert!(!motion.step(0.0, &show(20), 0, 500.0) || !motion.step(0.0, &show(20), 0, 500.0));
-        assert_eq!((motion.scroll, motion.opening(), motion.before()), (250.0, (1.0, 1.0), (0.0, 0.0)));
+        assert_eq!((motion.scroll, motion.opening(), motion.before()), (250.0, 1.0, (0.0, 0.0)));
         motion.closing = true;
         motion.step(0.0, &show(20), 0, 500.0);
         assert!(motion.closed());

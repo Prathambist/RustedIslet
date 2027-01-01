@@ -262,10 +262,19 @@ fn with_com(how: COINIT, act: impl FnOnce()) {
 
 /// What Explorer shows for it, in the middle of a square that many pixels wide.
 fn thumbnail(file: &Path, size: usize) -> Result<Square> {
+    explorers(&HSTRING::from(file), size, SIIGBF_RESIZETOFIT)
+}
+
+/// An app's own icon, from the name Windows knows it by.
+pub fn app_icon(id: &str, size: usize) -> Result<Square> {
+    explorers(&HSTRING::from(format!("shell:AppsFolder\\{id}")), size, SIIGBF_ICONONLY)
+}
+
+fn explorers(path: &HSTRING, size: usize, what: SIIGBF) -> Result<Square> {
     // SAFETY: every pointer outlives its call, the pixels are as long as the picture, and it's freed at the end.
     unsafe {
-        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(file), None)?;
-        let picture = item.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_RESIZETOFIT)?;
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(path, None)?;
+        let picture = item.GetImage(SIZE { cx: size as i32, cy: size as i32 }, what)?;
         let mut about = BITMAP::default();
         let known = GetObjectW(picture.into(), size_of::<BITMAP>() as i32, Some((&raw mut about).cast()));
         let (w, h) = (about.bmWidth, about.bmHeight.abs());
@@ -293,6 +302,13 @@ fn thumbnail(file: &Path, size: usize) -> Result<Square> {
         }
         // Photos come without any alpha, and are solid.
         let solid = if pixels.iter().all(|p| p >> 24 == 0) { 0xFF00_0000 } else { 0 };
+        // Some icons come with colours that aren't multiplied by their alpha yet, which shows as a colour above it.
+        if solid == 0 && pixels.iter().any(|p| (p & 0xFF).max(p >> 8 & 0xFF).max(p >> 16 & 0xFF) > p >> 24) {
+            for p in &mut pixels {
+                let times = |shift: u32| (((*p >> shift & 0xFF) * (*p >> 24) + 127) / 255) << shift;
+                *p = *p & 0xFF00_0000 | times(16) | times(8) | times(0);
+            }
+        }
         let (w, h) = (w as usize, h as usize);
         let mut square = vec![0; size * size];
         for (y, row) in pixels.chunks(w).enumerate() {

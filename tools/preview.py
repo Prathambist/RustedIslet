@@ -9,7 +9,7 @@ if not cover.exists():
     found = json.load(urllib.request.urlopen("https://itunes.apple.com/search?term=faye+webster+kingston&entity=song&limit=1"))
     urllib.request.urlretrieve(found["results"][0]["artworkUrl100"].replace("100x100", "600x600"), cover)
 subprocess.run(["cargo", "test", "-p", "island", "--", "--ignored", "the_readme_has_a_moving_picture"], cwd=root, check=True)
-frames = sorted((root / "target/preview").glob("[0-9]*.png"))
+frames = sorted((root / "target/preview").glob("[0-9][0-9][0-9][0-9].png"))
 done = root / "target/preview/done"
 done.mkdir(exist_ok=True)
 W, H = Image.open(frames[0]).size
@@ -36,8 +36,12 @@ pen.line([(x * 8, y * 8) for x, y in shape + shape[:2]], fill="black", width=14,
 arrow = arrow.resize((30, 44), Image.LANCZOS)
 
 # Where the pointer is, by second. The cards open and close as it comes and goes.
-OUT, ON = (0.80, 0.80), (0.56, 0.10)
-path = [(0, OUT), (0.6, OUT), (1.25, ON), (3.7, ON), (4.3, OUT), (5.7, OUT), (6.35, ON), (12.1, ON), (12.7, OUT), (99, OUT)]
+OUT, ON, BUTTON, TAB, TEXT, AWAY = (0.80, 0.80), (0.56, 0.09), (0.80, 0.09), (0.84, 0.24), (0.62, 0.45), (0.30, 0.45)
+path = [
+    (0, OUT), (0.4, OUT), (1.0, ON), (3.1, ON), (3.7, OUT), (4.8, OUT), (5.4, ON), (10.3, ON), (10.9, OUT),
+    (17.9, OUT), (18.5, BUTTON), (19.4, BUTTON), (20.3, TAB), (21, TAB), (21.6, TEXT), (22.1, TEXT), (22.7, AWAY),
+    (23.6, AWAY), (24.4, OUT), (99, OUT),
+]
 
 
 def pointer(t):
@@ -52,10 +56,14 @@ for i, file in enumerate(frames):
     frame = wall.copy()
     island = Image.open(file).convert("RGBA")
     frame.paste(island, (0, 0), island)
+    for part in sorted(file.parent.glob(file.stem + "-*.png")):
+        shown = int(part.stem.split("-")[2]) / 100
+        part = Image.open(part).convert("RGBA")
+        frame.paste(part, (0, 0), part.getchannel("A").point(lambda a: round(a * shown)))
     frame.paste(arrow, pointer(i * 0.03), arrow)
     frame.save(done / file.name, compress_level=1)
 
 out = root / "docs/preview.gif"
 size = ["-W", str(W), "-H", str(H)]
-subprocess.run([sys.argv[1], "-r", "33", "-Q", "100", *size, "-q", "-o", str(out), *[f.name for f in frames]], cwd=done, check=True)
+subprocess.run([sys.argv[1], "-r", "33", "-Q", "90", *size, "-q", "-o", str(out), *[f.name for f in frames]], cwd=done, check=True)
 print(f"{out}: {len(frames)} frames, {W} x {H}, {out.stat().st_size / 1e6:.1f} MB")

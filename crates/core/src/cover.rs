@@ -160,6 +160,8 @@ fn hsv([r, g, b]: [f64; 3]) -> (f64, f64, f64) {
 
 /// Rounds the corners of a square picture, with smooth edges.
 pub fn round_corners(pixels: &mut [u32], size: usize, radius: f64) {
+    // A size rounded down to whole pixels can be a little less than two corners.
+    let radius = radius.min(size as f64 / 2.0);
     let far = size as f64 - radius;
     for (i, pixel) in pixels.iter_mut().enumerate() {
         let (x, y) = ((i % size) as f64 + 0.5, (i / size) as f64 + 0.5);
@@ -258,6 +260,16 @@ mod tests {
         round_corners(&mut round, 20, 10.0);
         assert!(looks_like_icon(256, 256, &round, 20));
         assert!(is_square(300, 300) && is_square(640, 600) && !is_square(1280, 720) && !is_square(5, 0));
+    }
+
+    #[test]
+    fn corners_fit_a_picture_rounded_down_to_whole_pixels() {
+        // The tiny pill's cover on Large at 125%, and on Small at 150%: 22.4 and 21.12 pixels.
+        for (size, radius) in [(22, 11.2), (21, 10.56)] {
+            let mut pixels = vec![u32::MAX; size * size];
+            round_corners(&mut pixels, size, radius);
+            assert!(pixels[0] == 0 && pixels[size / 2 * size + size / 2] == u32::MAX);
+        }
     }
 
     #[test]

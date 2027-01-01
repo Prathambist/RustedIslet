@@ -81,6 +81,12 @@ impl Drop for Smooth {
     }
 }
 
+/// Whether Smooth shows the volume and brightness, so the island needn't too.
+// shortcut: its own switches for them aren't read, until someone turns those off and misses the island's.
+pub fn shows_levels() -> bool {
+    find().is_some()
+}
+
 /// Each screen has one, also while it's hidden. The one that only draws has no title.
 fn find() -> Option<HWND> {
     let mut last = None;
