@@ -101,6 +101,13 @@ impl Rule {
     }
 }
 
+/// The keys that go with V for copied texts and S for screenshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Alt,
+    WinAlt,
+}
+
 #[derive(Debug)]
 pub struct Settings {
     /// How many times its usual size the island is.
@@ -121,6 +128,12 @@ pub struct Settings {
     pub pet: Option<Pet>,
     pub performance: Performance,
     pub show_lyrics: bool,
+    /// Leave to ask the internet for anything.
+    pub online: bool,
+    /// Another song shows its cover and name for a moment.
+    pub show_next_song: bool,
+    /// Says when rain or snow is about to start.
+    pub rain_warning: bool,
     /// Looks for the song's own cover when the player gives none, or only a video's picture.
     pub find_covers: bool,
     /// How long a paused song keeps its pill. `None`: until its player closes.
@@ -155,6 +168,8 @@ pub struct Settings {
     /// Keeps text that's copied, for this many hours.
     pub keep_clips: bool,
     pub clip_hours: u32,
+    /// Opens copied texts and screenshots from any app. `None`: off.
+    pub shelf_keys: Option<Shortcut>,
     pub shelf: bool,
     /// New screenshots go on the shelf.
     pub catch_screenshots: bool,
@@ -217,6 +232,7 @@ impl Settings {
                 "High" => Performance::High,
                 _ => Performance::Medium,
             },
+            online: on("LookUpOnline", true),
             // They only come from the internet.
             show_lyrics: on("ShowLyrics", true) && on("LookUpOnline", true),
             find_covers: on("FindVideoArt", true) && on("LookUpOnline", true),
@@ -225,6 +241,8 @@ impl Settings {
                 .map(|s| Duration::from_secs(s.min(86_400) as u64)),
             hours24: on("Use24HourClock", false),
             real_bars: on("RealAudioVisualizer", true),
+            show_next_song: on("ShowNextSong", true),
+            rain_warning: on("RainWarning", true),
             allowed: Allowed {
                 spotify: on("SourceSpotify", true),
                 apple_music: on("SourceAppleMusic", true),
@@ -250,6 +268,11 @@ impl Settings {
             find_stats_covers: on("FindStatsCovers", true) && on("LookUpOnline", true),
             keep_clips: on("ClipboardHistoryEnabled", true),
             clip_hours: all.get("ClipboardRetentionHours").and_then(Value::as_i64).unwrap_or(168).clamp(1, 87_600) as u32,
+            shelf_keys: match word("ShelfShortcut") {
+                "WinAlt" => Some(Shortcut::WinAlt),
+                "Off" => None,
+                _ => Some(Shortcut::Alt),
+            },
             shelf: on("ShelfEnabled", true),
             catch_screenshots: on("CatchScreenshots", true),
             batteries: on("ShowDeviceBattery", true),
@@ -368,6 +391,8 @@ mod tests {
         assert!(shows("{}"));
         assert!(!shows(r#"{ "ShowLyrics": false }"#));
         assert!(!shows(r#"{ "LookUpOnline": false }"#));
+        let online = |text| Settings::read(text).unwrap().online;
+        assert!(online("{}") && !online(r#"{ "LookUpOnline": false }"#));
         let covers = |text| Settings::read(text).unwrap().find_covers;
         assert!(covers("{}") && !covers(r#"{ "LookUpOnline": false }"#) && !covers(r#"{ "FindVideoArt": false }"#));
     }

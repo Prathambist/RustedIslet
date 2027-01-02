@@ -19,6 +19,11 @@ version = "0.101"
 [dependencies.windows]
 version = "0.101"
 features = [
+    # The year in music's song previews.
+    "Foundation",
+    "Media",
+    "Media_Core",
+    "Media_Playback",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -31,10 +36,18 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
+    # Only for writing a PNG with WIC.
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# To check that a preview doesn't show up among Windows' players.
+[dev-dependencies.windows]
+version = "0.101"
+features = ["Media_Control"]

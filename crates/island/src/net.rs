@@ -5,7 +5,7 @@
 use crate::{WM_NEWS, post};
 use crate::watch::media::{Cover, cover_from};
 use islet_core::lyrics::{Line, Wanted, read_better_lyrics, read_lrclib};
-use islet_core::weather::{WEATHER_HOST, Weather, read_weather};
+use islet_core::weather::{Quarter, WEATHER_HOST, Weather, read_ahead, read_weather};
 use islet_shared::web::{Limits, Web};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,8 +22,8 @@ pub enum Found {
     Cover(Cover),
     /// `None` if the song has none. An error means there was no proper answer, so it's worth asking again.
     Lyrics(Result<Option<Vec<Line>>>),
-    /// `None` if there was no answer.
-    Weather(Option<Weather>),
+    /// `None` if there was no answer. With it, the next couple of hours.
+    Weather(Option<Weather>, Vec<Quarter>),
 }
 
 pub struct Question {
@@ -103,8 +103,8 @@ pub fn ask_weather(id: u64, path: String, answers: Sender<Answer>) {
     // If no thread can be made, it's asked again next time.
     let _ = thread::Builder::new().name("weather".into()).spawn(move || {
         let answer = Web::open(w!("desktop-lyrics/0.1")).and_then(|web| web.text(WEATHER_HOST, &path));
-        let weather = answer.ok().filter(|a| a.0 == 200).and_then(|a| read_weather(&a.1));
-        let _ = answers.send((id, Found::Weather(weather)));
+        let answer = answer.ok().filter(|a| a.0 == 200).map(|a| a.1).unwrap_or_default();
+        let _ = answers.send((id, Found::Weather(read_weather(&answer), read_ahead(&answer))));
         post(WM_NEWS, 0, 0);
     });
 }
@@ -168,5 +168,6 @@ mod tests {
         let (status, answer) = web.text(WEATHER_HOST, &islet_core::weather::weather_path(&town, false)).unwrap();
         let weather = read_weather(&answer).unwrap();
         assert!(status == 200 && weather.sunset > weather.sunrise, "{weather:?}");
+        assert_eq!(read_ahead(&answer).len(), 8);
     }
 }

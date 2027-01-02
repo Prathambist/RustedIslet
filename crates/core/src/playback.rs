@@ -62,6 +62,22 @@ impl TimeText {
     }
 }
 
+/// Tells when another song comes on, by its title and artist.
+#[derive(Default)]
+pub struct LastSong(Vec<u16>, Vec<u16>);
+
+impl LastSong {
+    /// Not for the first one, and not while it's paused: that one counts once it plays.
+    pub fn another(&mut self, title: &[u16], artist: &[u16], playing: bool) -> bool {
+        let first = self.0.is_empty();
+        if title.is_empty() || !first && (!playing || self.0 == title && self.1 == artist) {
+            return false;
+        }
+        (self.0, self.1) = (title.to_vec(), artist.to_vec());
+        !first
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +113,26 @@ mod tests {
             let text = TimeText::new(seconds * SECOND, remaining);
             assert_eq!(String::from_utf16(text.as_slice()).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn only_another_song_that_plays_counts() {
+        let mut last = LastSong::default();
+        let mut hear = |title: &str, artist: &str, playing| {
+            let utf16 = |t: &str| t.encode_utf16().collect::<Vec<_>>();
+            last.another(&utf16(title), &utf16(artist), playing)
+        };
+        // The first, even if it's found paused.
+        assert!(!hear("One", "A", false));
+        assert!(!hear("One", "A", true));
+        assert!(hear("Two", "A", true));
+        // Paused, resumed, and told again.
+        assert!(!hear("Two", "A", false));
+        assert!(!hear("Two", "A", true));
+        assert!(!hear("Three", "A", false));
+        assert!(hear("Three", "A", true));
+        assert!(hear("Three", "B", true));
+        assert!(!hear("", "", true));
+        assert!(!hear("Three", "B", true));
     }
 }

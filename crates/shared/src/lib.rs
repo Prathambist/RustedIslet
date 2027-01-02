@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP};
 use windows::core::{HSTRING, PCWSTR, w};
 
 pub const ISLAND: &str = "rustedislet.exe";
@@ -38,6 +38,9 @@ pub const PLAYER_PLAY_PAUSE: usize = 1;
 pub const PLAYER_NEXT: usize = 2;
 pub const PLAYER_PREVIOUS: usize = 3;
 pub const PLAYER_SEEK: usize = 4;
+/// From the year in music, which plays songs of its own: quiet please, and carry on as it was.
+pub const PLAYER_HUSH: usize = 5;
+pub const PLAYER_RESUME: usize = 6;
 /// To the player, with `WM_COPYDATA`: the song, or its cover as a picture file, empty if there's none.
 pub const SENDS_SONG: usize = 1;
 pub const SENDS_COVER: usize = 2;
@@ -69,6 +72,14 @@ pub fn song_colour() -> Option<u32> {
     // SAFETY: the number is live for the call, which gives up on an island that doesn't answer soon.
     unsafe { SendMessageTimeoutW(island()?, WM_COLOUR, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut colour)) };
     (colour != 0).then_some(colour as u32)
+}
+
+/// Opens the year in music, full screen. One that's open already comes to the front.
+pub fn show_year() {
+    let window = island().map_or(0, |w| w.0 as isize).to_string();
+    let Some(Ok(year)) = beside(PLAYER).map(|p| std::process::Command::new(p).args(["year", &window]).spawn()) else { return };
+    // SAFETY: only a permission. Without it the year still shows, but the keys wouldn't reach it.
+    let _ = unsafe { AllowSetForegroundWindow(year.id()) };
 }
 
 pub fn tell_settings_changed() {
@@ -104,6 +115,15 @@ const NAME: PCWSTR = w!("RustedIslet");
 pub fn starts_at_sign_in() -> bool {
     // SAFETY: only asks whether it's there.
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
+}
+
+/// Whether notifications are switched off in Windows itself, for every app. Then none ever come.
+pub fn notices_are_off() -> bool {
+    let (mut on, mut size) = (1u32, 4);
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\PushNotifications");
+    // SAFETY: `on` is live and as long as `size` says. It stays 1 if Windows never wrote it down.
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("ToastEnabled"), RRF_RT_REG_DWORD, None, Some((&raw mut on).cast()), Some(&mut size)) };
+    read == ERROR_SUCCESS && on == 0
 }
 
 pub fn start_at_sign_in(on: bool) {

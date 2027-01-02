@@ -8,13 +8,13 @@ use crate::palette::Palette;
 use crate::update;
 use islet_core::cover::NO_COVER;
 use islet_core::files;
-use islet_core::pages::{CLIPBOARD, Is, Kind, LISTENING, PAGES, Place, Row, Values, find, process_name, set_choice, set_switch};
+use islet_core::pages::{CLIPBOARD, Is, Kind, LISTENING, NOTICES, NOTICES_OFF, PAGES, Place, Row, Values, find, process_name, set_choice, set_switch};
 use islet_core::release::Version;
 use islet_core::settings::{Change, Rule, Town};
 use islet_core::weather::{TOWNS_HOST, read_town, town_path};
 use islet_shared::icon::icon;
 use islet_shared::web::Web;
-use islet_shared::{SETTINGS, beside, installed, song_colour, start_at_sign_in, starts_at_sign_in, tell_settings_changed};
+use islet_shared::{SETTINGS, beside, installed, notices_are_off, song_colour, start_at_sign_in, starts_at_sign_in, tell_settings_changed};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
@@ -181,6 +181,8 @@ struct Ui {
     town: RefCell<String>,
     /// The settings as last shown.
     text: RefCell<String>,
+    /// Whether Windows had notifications switched off then.
+    notices_off: Cell<bool>,
     current: Cell<usize>,
     scroll: Cell<i32>,
     /// Where it's scrolling to.
@@ -273,6 +275,7 @@ pub fn run(page: Option<&str>) -> Result<()> {
             current: Cell::new(0),
             scroll: Cell::new(0),
             aim: Cell::new(0),
+            notices_off: Cell::new(false),
             tall: Cell::new(0),
             focus: Cell::new(list),
         };
@@ -531,6 +534,7 @@ impl Ui {
 
     /// Builds the page from the settings as they are now, keeping its place and the keyboard's.
     fn show_page(&self) {
+        self.notices_off.set(notices_are_off());
         let look = self.look();
         let query = self.typed(|i| matches!(i, Item::SearchClips)).unwrap_or_default();
         // SAFETY: the page is live and this thread's, and so are the controls on it.
@@ -578,10 +582,10 @@ impl Ui {
         }
     }
 
-    /// The settings may have been changed from the island's menu meanwhile.
+    /// The settings may have been changed from the island's menu meanwhile, or in Windows.
     fn refresh(&self) {
         self.recolour();
-        if *self.text.borrow() != files::text() {
+        if *self.text.borrow() != files::text() || self.notices_off.get() != notices_are_off() {
             self.show_page();
         } else {
             clips::refresh();
@@ -1175,6 +1179,9 @@ impl Builder {
             self.y += look.px(20);
             let owner = with(|ui| ui.window);
             self.y += listening::put(owner, self.page, STATS, look.clone(), (self.left, self.y, self.width));
+        }
+        if page.name == NOTICES && notices_are_off() {
+            self.group("", [&NOTICES_OFF]);
         }
         for group in page.groups {
             self.group(group.name, group.rows);

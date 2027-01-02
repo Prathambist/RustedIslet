@@ -15,6 +15,8 @@ pub struct Motion {
     pub timer_room: Spring,
     /// The same two, for when a card next opens.
     wanted: (f64, f64),
+    /// How wide the notice is, for its words.
+    notice: f64,
     fades: [Spring; Surface::ALL.len()],
     behind: Spring,
     behind_card: Spring,
@@ -32,6 +34,7 @@ impl Motion {
             room: Spring::new(0.0, 1.0, 1.0),
             timer_room: Spring::new(0.0, 1.0, 1.0),
             wanted: (0.0, 0.0),
+            notice: Surface::Notice.size().0,
             fades: Surface::ALL.map(|s| Spring::new(f64::from(s == shape), 0.2, 1.0)),
             behind: Spring::new(f64::from(has_picture(shape)), 0.2, 1.0),
             behind_card: Spring::new(f64::from(shape == Surface::ClockCard), 0.3, 1.0),
@@ -82,13 +85,33 @@ impl Motion {
 
     /// A shape's size, with room on the cards for what they have now.
     pub fn size_of(&self, surface: Surface) -> (f64, f64) {
-        let (width, height) = surface.size();
+        let (mut width, height) = surface.size();
+        if surface == Surface::Notice {
+            width = self.notice;
+        }
         let more = match surface {
             Surface::MusicCard => self.room.value + self.timer_room.value,
             Surface::ClockCard => self.timer_room.value,
             _ => 0.0,
         };
         (width, height + more)
+    }
+
+    /// Sets how wide the notice is. Now, if it shows.
+    pub fn widen(&mut self, width: f64, animate: bool) {
+        self.notice = width;
+        if self.shape != Surface::Notice {
+            return;
+        }
+        // As on a card, what shows already stays while the shape changes.
+        if self.reveal() > 0.99 {
+            self.from = (width, self.height.target);
+        }
+        self.width.configure(0.29 * self.quick, 0.82);
+        self.width.target = width;
+        if !animate {
+            self.width.snap(width);
+        }
     }
 
     /// Makes room on the cards for lyrics, which only the music card has, and for the timer. Now, if
@@ -249,6 +272,22 @@ mod tests {
         motion.make_room(48.0, 0.0, true);
         run(&mut motion, 180);
         assert_eq!(motion.height.value, 150.0);
+    }
+
+    #[test]
+    fn a_notice_takes_the_width_of_its_words_and_keeps_showing_when_the_next_differs() {
+        let mut motion = Motion::new(Surface::Clock, 0.85);
+        motion.widen(250.0, true);
+        assert_eq!(motion.width.target, 210.0);
+        motion.change(Surface::Notice, true);
+        run(&mut motion, 180);
+        assert_eq!(motion.width.value, 250.0);
+        motion.widen(340.0, true);
+        for _ in 0..180 {
+            run(&mut motion, 1);
+            assert_eq!(motion.opacity(Surface::Notice), 1.0);
+        }
+        assert_eq!((motion.width.value, motion.size_of(Surface::Notice)), (340.0, (340.0, 54.0)));
     }
 
     #[test]

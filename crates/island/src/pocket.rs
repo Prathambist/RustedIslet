@@ -48,6 +48,8 @@ const TEXTS: usize = 40;
 const QUERY: usize = 60;
 /// The keyboard went to another window. That one is only told straight away, not in the message loop.
 const WM_UNFOCUSED: u32 = WM_APP;
+/// Alt+F4, which likewise reaches only the window procedure.
+const WM_CLOSES: u32 = WM_APP + 1;
 
 /// Where the button is, seen from the island.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +104,11 @@ enum Act {
     Type,
     Paste,
     Copy(usize),
+    /// Enter: the text, or that picture's file, goes back to where one was typing.
+    Send(usize),
+    SendFile(usize, PathBuf),
+    /// Tab: to the other tab.
+    Turn,
     Clear(Tab),
     Show(PathBuf),
     Drag(PathBuf),
@@ -121,8 +128,14 @@ struct Contents {
     query: String,
     /// The first half of a letter that comes in two.
     half: Option<u16>,
-    /// The keyboard is its own.
-    types: bool,
+    /// The keyboard is the window's.
+    keys: bool,
+    /// A shortcut opened it.
+    by_key: bool,
+    /// So the first one is chosen as soon as it's there.
+    first: bool,
+    /// What the arrow keys are on, counted among what shows.
+    chosen: Option<usize>,
     /// Whose it was before.
     typed_before: HWND,
     scroll: Spring,
@@ -152,7 +165,10 @@ impl Contents {
             cards: vec![],
             query: String::new(),
             half: None,
-            types: false,
+            keys: false,
+            by_key: false,
+            first: false,
+            chosen: None,
             typed_before: HWND::default(),
             scroll: Spring::new(0.0, 0.28, 1.0),
             turned: 0.0,
@@ -168,6 +184,7 @@ impl Contents {
     fn turn_to(&mut self, tab: Tab) {
         let before = std::mem::replace(self, Self::new(tab));
         (self.on, self.at, self.typed_before) = (before.on, before.at, before.typed_before);
+        (self.keys, self.by_key, self.first) = (before.keys, before.by_key, before.first);
         self.on.target = place_of(tab);
     }
 
@@ -195,6 +212,26 @@ impl Contents {
             Card { text: draw::one_line(&mut canvas, &c.text), age: age(c.copied, now).encode_utf16().collect() }
         };
         self.cards = self.found.iter().map(card).collect();
+        let chooses = self.first || !self.query.trim().is_empty();
+        self.chosen = (chooses && self.count() > 0).then_some(0);
+    }
+
+    /// How many there are to choose from.
+    fn count(&self) -> usize {
+        if self.tab == Tab::Screens { self.files.len() } else { self.cards.len() }
+    }
+
+    fn part(&self, i: usize) -> Part {
+        if self.tab == Tab::Screens { Part::Picture(i) } else { Part::Text(i) }
+    }
+
+    /// Enter takes the chosen one. A text needs none chosen: the first then.
+    fn enter(&self) -> Act {
+        if self.tab == Tab::Screens {
+            return self.chosen.and_then(|i| Some(Act::SendFile(i, self.files.get(i)?.clone()))).unwrap_or(Act::Nothing);
+        }
+        let i = self.chosen.unwrap_or(0);
+        if i < self.found.len() { Act::Send(i) } else { Act::Nothing }
     }
 
     fn text(&self, i: usize) -> Option<&str> {
@@ -315,7 +352,7 @@ impl Pocket {
         if let Some(contents) = &mut self.contents {
             contents.hot = None;
             contents.pointer = None;
-            contents.types = false;
+            (contents.keys, contents.first) = (false, false);
             // Also from the other tab, where the keyboard can still be.
             if let Some(face) = self.window.as_ref().filter(|_| !contents.typed_before.is_invalid()) {
                 face.window.give_back(contents.typed_before);
@@ -345,6 +382,32 @@ impl Pocket {
             }
             self.redraw();
         }
+    }
+
+    fn by_key(&self) -> bool {
+        self.contents.as_ref().is_some_and(|c| c.by_key)
+    }
+
+    /// A shortcut was pressed. On the tab that's open it closes the window. Says whether to show that tab.
+    fn shortcut(&mut self, tab: Tab) -> bool {
+        let shown = self.open.is_some() && self.contents.as_ref().is_some_and(|c| c.tab == tab);
+        if shown {
+            self.close();
+        }
+        !shown
+    }
+
+    /// Makes the window for a shortcut, at its place and still unseen, so the keyboard can be taken at once.
+    fn appear(&mut self, spot: Spot, music: Option<&NowPlaying>) {
+        // With no button, nothing has moved this along.
+        if self.pop.gone() {
+            self.x.snap(spot.x);
+        }
+        self.spot = Some(spot);
+        if let Some(contents) = &mut self.contents {
+            contents.by_key = true;
+        }
+        self.show_window(spot, music);
     }
 
     /// Out of sight at once, with what's in it.
@@ -420,7 +483,10 @@ impl Pocket {
             }
         } else {
             self.pop.leave();
-            self.close();
+            // One opened by a shortcut doesn't need the button.
+            if !self.by_key() {
+                self.close();
+            }
         }
         if lively {
             self.pop.step(gap);
@@ -478,7 +544,8 @@ impl Pocket {
     fn step_window(&mut self, gap: f64, spot: Spot, music: Option<&NowPlaying>, lively: bool) {
         let Some(contents) = &mut self.contents else { return };
         let is_open = self.open.is_some();
-        let comes = is_open && (contents.at.is_some() || !contents.waits);
+        // Unseen until it's read. Turning to the other tab, it stays.
+        let comes = is_open && (!contents.waits || !self.window_pop.gone());
         if comes { self.window_pop.enter() } else { self.window_pop.leave() }
         if lively {
             self.window_pop.step(gap);
@@ -535,8 +602,9 @@ impl Pocket {
                 pictures: &contents.pictures,
                 texts: &contents.cards,
                 query: &contents.query,
-                typing: contents.types,
+                typing: contents.keys && contents.tab == Tab::Clips,
                 hot: contents.hot,
+                chosen: contents.chosen.map(|i| contents.part(i)),
                 copied: contents.copied,
             };
             draw::window(&mut face.canvas, look, music, &view);
@@ -592,8 +660,13 @@ impl Pocket {
                 Act::Nothing
             }
             WM_CHAR => self.typed(message.wParam.0 as u16),
+            WM_KEYDOWN => return self.key(VIRTUAL_KEY(message.wParam.0 as u16)),
+            WM_CLOSES => {
+                self.close();
+                Act::Nothing
+            }
             WM_UNFOCUSED => {
-                if self.contents.as_ref().is_some_and(|c| c.types) {
+                if self.contents.as_ref().is_some_and(|c| c.keys) {
                     self.close();
                 }
                 Act::Nothing
@@ -622,9 +695,9 @@ impl Pocket {
         }
         self.came |= inside && which == Which::Window;
         let over = [&self.button, &self.window].into_iter().flatten().any(|f| f.inside);
-        let types = self.contents.as_ref().is_some_and(|c| c.types);
+        let keys = self.contents.as_ref().is_some_and(|c| c.keys);
         self.close_at = match (over, self.came) {
-            _ if types => None,
+            _ if keys => None,
             (true, true) => None,
             (true, false) => Some(now + COMES),
             (false, _) => Some(now + LEAVES),
@@ -728,9 +801,9 @@ impl Pocket {
     // ---------- The keyboard ----------
 
     /// Whether the keyboard is the window's now. While it is, the pointer can go anywhere.
-    fn types(&mut self, on: bool) {
-        if let Some(contents) = self.contents.as_mut().filter(|c| c.tab == Tab::Clips) {
-            contents.types = on;
+    fn keys(&mut self, on: bool) {
+        if let Some(contents) = &mut self.contents {
+            contents.keys = on;
             if on {
                 self.close_at = None;
             }
@@ -738,9 +811,60 @@ impl Pocket {
         }
     }
 
+    /// The window asked for the keyboard. `before` had it until then, or it didn't get it.
+    fn took(&mut self, before: Option<HWND>) {
+        let own = self.window.as_ref().map(|f| f.window.0);
+        if let (Some(contents), Some(before)) = (&mut self.contents, before.filter(|&b| Some(b) != own)) {
+            contents.typed_before = before;
+        }
+        self.keys(before.is_some());
+    }
+
+    /// A key that's no letter. `None` if it means nothing here.
+    fn key(&mut self, key: VIRTUAL_KEY) -> Option<Act> {
+        let contents = self.contents.as_mut().filter(|c| c.keys && self.open.is_some())?;
+        if key == VK_TAB {
+            return Some(Act::Turn);
+        }
+        let by = match (contents.tab, key) {
+            (Tab::Clips, VK_UP) | (Tab::Screens, VK_LEFT) => -1,
+            (Tab::Clips, VK_DOWN) | (Tab::Screens, VK_RIGHT) => 1,
+            (Tab::Screens, VK_UP) => -2,
+            (Tab::Screens, VK_DOWN) => 2,
+            _ => return None,
+        };
+        contents.chosen = layout::chosen_after(contents.chosen, by, contents.count());
+        if let Some(i) = contents.chosen {
+            let shows = Shows { scroll: contents.scroll.target, ..contents.shows() };
+            contents.scroll.target = shows.scrolled_to(i);
+        }
+        self.redraw();
+        Some(Act::Nothing)
+    }
+
+    /// After Enter, with the thing on the clipboard: gives the keyboard back and closes. Says whether the
+    /// window one was typing in has it, to be pasted into. If not, the window stays and says "Copied".
+    fn hand_back(&mut self, i: usize) -> bool {
+        let Some(contents) = &mut self.contents else { return false };
+        let before = contents.typed_before;
+        if let Some(face) = self.window.as_ref().filter(|_| !before.is_invalid()) {
+            face.window.give_back(before);
+            // SAFETY: a plain question.
+            if unsafe { GetForegroundWindow() } == before {
+                self.close();
+                return true;
+            }
+        }
+        contents.copied = Some(i);
+        self.redraw();
+        false
+    }
+
     /// A letter as Windows sends it, or a key that counts as one.
     fn typed(&mut self, letter: u16) -> Act {
         const BACKSPACE: u16 = 8;
+        // `key` has it.
+        const TAB: u16 = 9;
         const ENTER: u16 = 13;
         const PASTE: u16 = 22;
         const ESCAPE: u16 = 27;
@@ -750,8 +874,14 @@ impl Pocket {
             self.close();
             return Act::Nothing;
         }
+        if !contents.keys || letter == TAB {
+            return Act::Nothing;
+        }
+        if letter == ENTER {
+            return contents.enter();
+        }
         // The other tab has nothing to search.
-        if !contents.types {
+        if contents.tab != Tab::Clips {
             return Act::Nothing;
         }
         let half = contents.half.take();
@@ -764,7 +894,6 @@ impl Pocket {
                 contents.query.clear();
                 contents.search();
             }
-            ENTER => return if contents.found.is_empty() { Act::Nothing } else { Act::Copy(0) },
             PASTE => return Act::Paste,
             0xD800..0xDC00 => contents.half = Some(letter),
             // A half without its other one is no letter.
@@ -794,9 +923,9 @@ impl Pocket {
         }
         self.unpress();
         // A menu takes the keyboard, and the message about it.
-        let types = self.contents.as_ref().is_some_and(|c| c.types);
+        let keys = self.contents.as_ref().is_some_and(|c| c.keys);
         // SAFETY: a plain question.
-        if types && self.window.as_ref().is_some_and(|f| f.window.0 != unsafe { GetForegroundWindow() }) {
+        if keys && self.window.as_ref().is_some_and(|f| f.window.0 != unsafe { GetForegroundWindow() }) {
             self.close();
         }
         let mut at = POINT::default();
@@ -968,11 +1097,49 @@ impl Drop for Window {
 extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: Windows calls this with a live window, and gets its own answer. Posting only leaves a message.
     unsafe {
-        if message == WM_KILLFOCUS {
-            let _ = PostMessageW(Some(window), WM_UNFOCUSED, WPARAM(0), LPARAM(0));
+        match message {
+            WM_KILLFOCUS => {
+                let _ = PostMessageW(Some(window), WM_UNFOCUSED, WPARAM(0), LPARAM(0));
+            }
+            // Alt is still held from the shortcut as the window takes the keyboard. Windows would open a
+            // menu when it's let go, which freezes the island. Alt+F4 alone goes on.
+            WM_SYSKEYDOWN if w.0 == usize::from(VK_F4.0) => {}
+            WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR => return LRESULT(0),
+            WM_SYSCOMMAND if w.0 & 0xFFF0 == SC_KEYMENU as usize => return LRESULT(0),
+            // Destroyed here, the pocket wouldn't know.
+            WM_CLOSE => {
+                let _ = PostMessageW(Some(window), WM_CLOSES, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            _ => {}
         }
         DefWindowProcW(window, message, w, l)
     }
+}
+
+/// The keys that paste, as whether each goes up. First up go those that would make it something else.
+fn paste_keys(held: impl Fn(VIRTUAL_KEY) -> bool) -> Vec<(VIRTUAL_KEY, bool)> {
+    let spoil = [VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN].into_iter().filter(|&k| held(k));
+    let paste = [(VK_CONTROL, false), (VK_V, false), (VK_V, true), (VK_CONTROL, true)];
+    spoil.map(|k| (k, true)).chain(paste).collect()
+}
+
+/// Presses Ctrl+V for whoever has the keyboard.
+fn paste() {
+    // SAFETY: a plain question about a key.
+    let keys = paste_keys(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0);
+    let input = |(key, up): (VIRTUAL_KEY, bool)| {
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if [VK_RMENU, VK_LWIN, VK_RWIN].contains(&key) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } } }
+    };
+    let inputs: Vec<INPUT> = keys.into_iter().map(input).collect();
+    // shortcut: an administrator's window takes no keys from us, and Windows doesn't say so. It's still
+    // on the clipboard to paste by hand.
+    // SAFETY: every one is a keyboard's, and their size is given.
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
 impl App {
@@ -1015,11 +1182,22 @@ impl App {
             Some(Act::Nothing) => {}
             Some(Act::Read(tab)) => self.read_pocket(tab, false),
             Some(Act::Clear(tab)) => self.read_pocket(tab, true),
-            Some(Act::Type) => {
-                let before = self.pocket.window.as_ref().and_then(|f| f.window.take_keyboard());
-                self.pocket.types(before.is_some());
-                if let (Some(contents), Some(before)) = (&mut self.pocket.contents, before.filter(|b| *b != message.hwnd)) {
-                    contents.typed_before = before;
+            Some(Act::Type) => self.pocket_takes_keyboard(),
+            Some(Act::Turn) => {
+                let other = self.pocket.contents.as_ref().map(|c| if c.tab == Tab::Screens { Tab::Clips } else { Tab::Screens });
+                if let Some(tab) = other.filter(|&tab| self.pocket_keeps(tab)) {
+                    self.read_pocket(tab, false);
+                }
+            }
+            Some(Act::Send(i)) => {
+                let text = self.pocket.contents.as_ref().and_then(|c| c.text(i));
+                if text.is_some_and(|text| clipboard::copy_text(self.window, text).is_ok()) && self.pocket.hand_back(i) {
+                    paste();
+                }
+            }
+            Some(Act::SendFile(i, file)) => {
+                if clipboard::copy_file(self.window, &file).is_ok() && self.pocket.hand_back(i) {
+                    paste();
                 }
             }
             Some(Act::Paste) => {
@@ -1047,6 +1225,37 @@ impl App {
         true
     }
 
+    fn pocket_keeps(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Screens => self.catches(),
+            Tab::Clips => self.settings.keep_clips,
+        }
+    }
+
+    fn pocket_takes_keyboard(&mut self) {
+        let before = self.pocket.window.as_ref().and_then(|f| f.window.take_keyboard());
+        self.pocket.took(before);
+    }
+
+    /// A shortcut was pressed. Opens that tab with the keyboard, or closes it if it's the one open.
+    pub fn pocket_key(&mut self, tab: Tab) {
+        if self.hidden_for_app || self.place.held || !self.pocket_keeps(tab) || !self.pocket.shortcut(tab) {
+            return;
+        }
+        self.read_pocket(tab, false);
+        if let Some(contents) = &mut self.pocket.contents {
+            // Before asking where it goes, which for a shortcut is never nowhere.
+            contents.by_key = true;
+        }
+        let Some(spot) = self.pocket_spot() else { return self.pocket.close() };
+        self.pocket.appear(spot, self.playing.as_ref());
+        // In this same call: Windows only allows it right after the key press.
+        self.pocket_takes_keyboard();
+        if let Some(contents) = &mut self.pocket.contents {
+            contents.first = contents.keys;
+        }
+    }
+
     /// Reads that tab's things on a thread that then ends. With `clear` only the pinned texts stay, and no screenshots.
     fn read_pocket(&mut self, tab: Tab, clear: bool) {
         if clear && tab == Tab::Screens {
@@ -1067,6 +1276,16 @@ impl App {
 
     /// Where the button belongs now. `None` if nothing may show.
     fn pocket_spot(&mut self) -> Option<Spot> {
+        let spot = self.island_spot();
+        if self.hidden_for_app || !self.pocket.by_key() || spot.is_some_and(|s| s.shows) {
+            return spot;
+        }
+        // The taskbar is away or full. A window opened by a shortcut comes all the same, without the button.
+        Some(Spot { shows: false, ..self.floating_spot() })
+    }
+
+    /// The same by the island.
+    fn island_spot(&mut self) -> Option<Spot> {
         if self.hidden_for_app {
             return None;
         }
@@ -1084,6 +1303,12 @@ impl App {
             return spot;
         }
         self.pocket.own = None;
+        Some(self.floating_spot())
+    }
+
+    /// For an island that floats, at the top or bottom of the screen.
+    fn floating_spot(&self) -> Spot {
+        let shape = self.motion.shape;
         let (scale, wide) = (self.canvas.scale, self.screen.width);
         let size = Surface::Clock.size().1 * scale;
         let margin = (MARGIN * scale / self.settings.size).round();
@@ -1095,7 +1320,7 @@ impl App {
         let x = docked.unwrap_or(self.settings.x * wide).min(wide - margin - half).max(margin + half);
         let own = (shape != Surface::Hidden).then_some((x - half, x + half));
         let live = own.filter(|_| self.visible && self.place.docked.value < 0.05).map(|_| self.shown_span());
-        Some(self.spot_beside(own.ok_or(x), live, &[], (y, size, SMOOTH_GAP * scale, scale), false))
+        self.spot_beside(own.ok_or(x), live, &[], (y, size, SMOOTH_GAP * scale, scale), false)
     }
 
     /// The same in the taskbar. `None` if there's no room in it for the island.
@@ -1409,7 +1634,7 @@ mod tests {
         t.rest();
         t.open();
         assert_eq!(t.click(Some(Part::Clear)), Act::Clear(Tab::Clips));
-        t.pocket.types(true);
+        t.pocket.keys(true);
         t.write("two");
         t.rest();
         assert_eq!(t.click(Some(Part::Clear)), Act::Nothing);
@@ -1457,11 +1682,11 @@ mod tests {
         assert!(shown(&t).starts_with(&["one".into(), "two".into()]) && shown(&t).len() == TEXTS);
         t.write("one");
         assert_eq!(t.contents().query, "", "it hasn't the keyboard yet");
-        t.pocket.types(true);
+        t.pocket.keys(true);
         t.pocket.scroll(-3.0);
         t.write("ONE");
         assert_eq!(shown(&t), ["two and one", "one"]);
-        assert_eq!((t.contents().scroll.value, t.pocket.typed(13)), (0.0, Act::Copy(0)));
+        assert_eq!((t.contents().scroll.value, t.pocket.typed(13)), (0.0, Act::Send(0)));
         t.pocket.pointer(Which::Window, true, t.now);
         t.pocket.pointer(Which::Window, false, t.now);
         t.wait(COMES * 2);
@@ -1486,7 +1711,7 @@ mod tests {
         assert!(!t.is_open() && t.pocket.contents.is_none());
         // So does losing the keyboard.
         t.open();
-        t.pocket.types(true);
+        t.pocket.keys(true);
         let hwnd = t.pocket.window.as_ref().unwrap().window.0;
         t.pocket.on_message(&MSG { hwnd, message: WM_UNFOCUSED, ..Default::default() }, t.now);
         t.rest();
@@ -1499,13 +1724,13 @@ mod tests {
         t.pocket.renew(t.now, false);
         t.rest();
         t.open();
-        t.pocket.types(true);
+        t.pocket.keys(true);
         t.write("one");
         let late = t.pocket.open.as_ref().unwrap().0.clone();
         // From the click on, before anything new is read.
         let hears = t.pocket.read(Tab::Screens, t.now);
         let c = t.contents();
-        assert!(c.clips.capacity() + c.cards.capacity() + c.found.capacity() + c.query.capacity() == 0 && !c.types);
+        assert!(c.clips.capacity() + c.cards.capacity() + c.found.capacity() + c.query.capacity() == 0 && c.keys);
         assert!(late.send(Heard::Pocket(vec![], vec![])).is_err());
         t.step();
         assert!(t.is_open() && t.contents().on.value > 0.0);
@@ -1521,6 +1746,161 @@ mod tests {
         t.pocket.close();
         t.rest();
         assert!(t.pocket.contents.is_none() && !t.is_open());
+    }
+
+    /// As a shortcut opens it, without taking the real keyboard.
+    fn by_shortcut(t: &mut Try, tab: Tab) -> Sender<Heard> {
+        assert!(t.pocket.shortcut(tab));
+        let hears = t.pocket.read(tab, t.now);
+        t.pocket.appear(spot(), None);
+        t.pocket.took(Some(HWND::default()));
+        t.pocket.contents.as_mut().unwrap().first = true;
+        hears
+    }
+
+    fn texts(count: usize) -> Heard {
+        Heard::Pocket(vec![], (0..count).map(|n| Clip { text: format!("text {n}"), copied: clips::now(), pinned: false }).collect())
+    }
+
+    fn pictures(count: usize) -> Heard {
+        Heard::Pocket((0..count).map(|n| PathBuf::from("no such folder").join(format!("{n}.png"))).collect(), vec![])
+    }
+
+    fn press(t: &mut Try, key: VIRTUAL_KEY, times: usize) -> Option<usize> {
+        for _ in 0..times {
+            assert_eq!(t.pocket.key(key), Some(Act::Nothing));
+        }
+        t.rest();
+        t.contents().chosen
+    }
+
+    #[test]
+    fn a_shortcut_opens_it_unseen_and_loses_nothing_typed() {
+        let mut t = Try::new();
+        let hears = by_shortcut(&mut t, Tab::Clips);
+        let face = t.pocket.window.as_ref().unwrap();
+        assert_eq!(face.placed.unwrap().1, 0, "there, and fully see-through");
+        t.write("text 7");
+        t.wait(COMES * 2);
+        assert!(t.is_open() && t.pocket.button.is_none() && t.pocket.window_pop.gone());
+        assert_eq!(t.pocket.next(), [None, None]);
+        hears.send(texts(20)).unwrap();
+        t.rest();
+        assert_eq!(t.pocket.typed(13), Act::Send(0));
+        assert_eq!((t.contents().query.as_str(), t.contents().chosen), ("text 7", Some(0)));
+        assert_eq!(t.contents().text(0), Some("text 7"));
+        assert!(t.pocket.button.is_none() && t.pocket.window_pop.opacity() == 1.0);
+        // Nor does it mind where a button couldn't be.
+        t.spot = Some(Spot { out: false, shows: false, ..spot() });
+        t.rest();
+        t.spot = Some(Spot { out: false, ..spot() });
+        t.rest();
+        assert!(t.is_open() && t.pocket.open.is_some());
+    }
+
+    #[test]
+    fn a_shortcut_closes_its_own_tab_and_turns_to_the_other() {
+        let mut t = Try::new();
+        by_shortcut(&mut t, Tab::Clips).send(texts(2)).unwrap();
+        t.rest();
+        // The other one: it turns, and the keyboard stays.
+        by_shortcut(&mut t, Tab::Screens).send(pictures(2)).unwrap();
+        t.rest();
+        assert!(t.contents().keys && t.contents().tab == Tab::Screens && t.contents().chosen == Some(0));
+        assert!(!t.pocket.shortcut(Tab::Screens));
+        t.rest();
+        assert!(!t.is_open() && t.pocket.idle());
+    }
+
+    #[test]
+    fn arrows_choose_a_text_or_a_picture_and_keep_it_in_sight() {
+        let mut t = Try::new();
+        by_shortcut(&mut t, Tab::Clips).send(texts(20)).unwrap();
+        t.rest();
+        assert_eq!(press(&mut t, VK_UP, 1), Some(0));
+        assert_eq!((press(&mut t, VK_DOWN, 6), t.contents().scroll.value), (Some(6), 2.0 * TEXT));
+        assert_eq!((press(&mut t, VK_DOWN, 30), t.contents().scroll.value), (Some(19), t.contents().shows().farthest()));
+        assert_eq!((press(&mut t, VK_UP, 30), t.contents().scroll.value), (Some(0), 0.0));
+        assert_eq!(t.pocket.key(VK_LEFT), None);
+        // A search chooses its first result.
+        press(&mut t, VK_DOWN, 3);
+        t.write("text 1");
+        assert_eq!(t.contents().chosen, Some(0));
+        by_shortcut(&mut t, Tab::Screens).send(pictures(7)).unwrap();
+        t.rest();
+        assert_eq!(press(&mut t, VK_RIGHT, 1), Some(1));
+        assert_eq!((press(&mut t, VK_DOWN, 2), t.contents().scroll.value), (Some(5), PICTURE.1 + layout::GAP));
+        assert_eq!((press(&mut t, VK_DOWN, 5), press(&mut t, VK_RIGHT, 5)), (Some(6), Some(6)));
+        assert_eq!((press(&mut t, VK_UP, 9), t.contents().scroll.value), (Some(0), 0.0));
+        assert_eq!(press(&mut t, VK_LEFT, 2), Some(0));
+    }
+
+    #[test]
+    fn opened_by_a_click_nothing_is_chosen_until_asked() {
+        let mut t = Try::new();
+        t.pocket.renew(t.now, true);
+        t.rest();
+        let _ = t.pocket.read(Tab::Screens, t.now).send(pictures(3));
+        t.rest();
+        // Without the keyboard no key does anything.
+        assert_eq!((t.pocket.key(VK_RIGHT), t.pocket.typed(13), t.contents().chosen), (None, Act::Nothing, None));
+        t.pocket.took(Some(HWND::default()));
+        assert_eq!((t.pocket.typed(13), press(&mut t, VK_RIGHT, 1)), (Act::Nothing, Some(0)));
+    }
+
+    #[test]
+    fn enter_sends_the_chosen_one_and_tab_turns() {
+        let mut t = Try::new();
+        by_shortcut(&mut t, Tab::Screens).send(pictures(2)).unwrap();
+        t.rest();
+        press(&mut t, VK_RIGHT, 1);
+        let file = PathBuf::from("no such folder").join("1.png");
+        assert_eq!(t.pocket.typed(13), Act::SendFile(1, file));
+        // With nowhere to paste it, the window stays and says "Copied".
+        assert!(!t.pocket.hand_back(1));
+        assert_eq!((t.contents().copied, t.pocket.open.is_some()), (Some(1), true));
+        // Tab turns, and its letter isn't written. The keyboard stays.
+        assert_eq!((t.pocket.key(VK_TAB), t.pocket.typed(9)), (Some(Act::Turn), Act::Nothing));
+        let _ = t.pocket.read(Tab::Clips, t.now).send(texts(3));
+        t.rest();
+        t.write("\t");
+        assert!(t.contents().keys && t.contents().query.is_empty() && t.pocket.close_at.is_none());
+        press(&mut t, VK_DOWN, 2);
+        assert_eq!(t.pocket.typed(13), Act::Send(2));
+        // On the pictures too, losing the keyboard closes it, and so does Alt+F4.
+        for closes in [WM_UNFOCUSED, WM_CLOSES] {
+            by_shortcut(&mut t, Tab::Screens).send(pictures(1)).unwrap();
+            t.rest();
+            let hwnd = t.pocket.window.as_ref().unwrap().window.0;
+            t.pocket.on_message(&MSG { hwnd, message: closes, ..Default::default() }, t.now);
+            t.rest();
+            assert!(!t.is_open());
+        }
+    }
+
+    #[test]
+    fn alt_opens_no_menu_and_alt_f4_only_asks() {
+        let mut t = Try::new();
+        by_shortcut(&mut t, Tab::Clips);
+        let window = t.pocket.window.as_ref().unwrap().window.0;
+        let mut heard = MSG::default();
+        // SAFETY: this thread's own window, which answers at once, and a message that's live.
+        unsafe {
+            SendMessageW(window, WM_SYSKEYUP, Some(WPARAM(usize::from(VK_MENU.0))), None);
+            SendMessageW(window, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), None);
+            SendMessageW(window, WM_CLOSE, None, None);
+            assert!(IsWindow(Some(window)).as_bool());
+            assert!(PeekMessageW(&mut heard, Some(window), WM_CLOSES, WM_CLOSES, PM_REMOVE).as_bool());
+        }
+    }
+
+    #[test]
+    fn pasting_lets_go_of_what_would_spoil_it() {
+        let paste = [(VK_CONTROL, false), (VK_V, false), (VK_V, true), (VK_CONTROL, true)];
+        assert_eq!(paste_keys(|_| false), paste);
+        let held = paste_keys(|k| k == VK_LMENU || k == VK_RSHIFT);
+        assert_eq!(held[..2], [(VK_LMENU, true), (VK_RSHIFT, true)]);
+        assert_eq!(held[2..], paste);
     }
 
     #[test]

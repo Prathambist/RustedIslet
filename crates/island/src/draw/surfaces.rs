@@ -3,20 +3,22 @@
 use crate::draw::canvas::{Canvas, Picture, Rect, fade};
 use crate::draw::shelf::{ShelfView, shelf_button, shelf_card};
 use crate::watch::media::{COVERS, Song, WASH};
-use crate::watch::notices::{BADGE, Notice};
+use crate::watch::notices::{BADGE, Notice, Opens};
 use crate::draw::text::{Align, Font, ICONS, LIGHT, Light, REGULAR, SEMIBOLD};
 use islet_core::alerts::Change;
 use islet_core::bars::BARS;
 use islet_core::card::*;
 use islet_core::clock::Clock;
-use islet_core::cover::{NO_COVER, blend, tone};
+use islet_core::cover::{NO_COVER, blend, halfway, tone};
 use islet_core::lyrics::{Line, sung};
 use islet_core::motion::{Motion, corner_radius};
+use islet_core::pets::{Pet, Pose, pose, tiny};
 use islet_core::playback::{SECOND, TimeText};
 use islet_core::settings::Theme;
 use islet_core::spring::Spring;
 use islet_core::stage::{LEAD, Stage, Style};
 use islet_core::state::Surface;
+use islet_core::focus::Focus;
 use islet_core::timer::{Alert, STRIPS, Timer, brightness, dots, short, strip, whole_seconds};
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 
@@ -63,6 +65,8 @@ pub struct Behind<'a> {
     pub view: &'a View,
     /// The day's artist: a cover, the name, and how much was listened to. Without one it's the weather.
     pub artist: Option<(&'a Picture, &'a [u16], &'a [u16])>,
+    /// It's a pet's room, painted for the shape as it is now, all the way from the pill to the card.
+    pub pet: bool,
 }
 
 /// How large that is, in units: the card with its timer, and a little for when it bounces.
@@ -79,12 +83,16 @@ pub struct NowPlaying {
     pub bars: [f64; BARS],
     /// Where the progress line is being dragged to, from 0 to 1.
     pub seeking: Option<f64>,
+    /// The chosen pet, which sits on the progress line.
+    pub pet: Option<Pet>,
+    /// Where on the line the pet was last drawn, and how, for drawing it again with the bars.
+    drawn: std::cell::Cell<Option<(f64, Pose)>>,
 }
 
 impl NowPlaying {
     pub fn new(song: Song) -> Self {
         let covers = pictures(&song);
-        Self { song, covers, bars: [0.0; BARS], seeking: None }
+        Self { song, covers, bars: [0.0; BARS], seeking: None, pet: None, drawn: Default::default() }
     }
 
     pub fn update(&mut self, song: Song) {
@@ -102,13 +110,21 @@ impl NowPlaying {
 /// A notice, ready to draw.
 pub struct Shown {
     pub notice: Notice,
+    face: Option<Picture>,
     picture: Option<Picture>,
 }
 
 impl Shown {
     pub fn new(mut notice: Notice) -> Self {
-        let picture = notice.picture.take().and_then(|(size, pixels)| Picture::new(size, pixels));
-        Self { notice, picture }
+        let made = |(size, pixels)| Picture::new(size, pixels);
+        let face = notice.face.take().and_then(made);
+        let picture = notice.picture.take().and_then(made);
+        Self { notice, face, picture }
+    }
+
+    /// What a click does, which happens once.
+    pub fn take_opens(&mut self) -> Opens {
+        std::mem::replace(&mut self.notice.opens, Opens::Nothing)
     }
 }
 
@@ -120,6 +136,9 @@ pub struct TimerView {
     pub minutes: u8,
     /// How the light at the end looks.
     pub alert: Alert,
+    /// The part of a focus session, and whether that makes it a break now.
+    pub focus: Option<Focus>,
+    pub on_break: bool,
 }
 
 /// The volume or brightness, or a device that came or went, and how it moves on the island.
@@ -232,6 +251,12 @@ pub struct Scene<'a> {
     pub can_fill: bool,
 }
 
+/// How far down a pet's picture is on a shape `h` high. The pointer finds the pet with it too.
+pub fn lift(motion: &Motion, view: &View, h: f64) -> f64 {
+    let open = motion.behind_card();
+    open * (h + 6.0 * open - (view.cells.len() / view.across) as f64 * view.size)
+}
+
 pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
     let Scene { look, stretch, weather, in_clock, today, .. } = scene;
     let Scene { motion, clock, music, level, notice, timer, hot, lyrics, now, at: (left, top), from_bottom, can_fill, .. } = scene;
@@ -251,7 +276,13 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
     let view = view.filter(|_| !counts && in_clock && weather.is_some());
     let scenic = view.is_some();
     let shows = motion.behind();
-    let card = if scene.behind.is_some() { shows * motion.behind_card() } else { 0.0 };
+    let turned = shows * motion.behind_card();
+    let card = match scene.behind {
+        // A pet's takes the pill's place at once, as two rooms of different sizes would show two cats.
+        Some(behind) if behind.pet && scenic && turned > 0.003 => shows,
+        Some(_) => turned,
+        None => 0.0,
+    };
     let covers = |opacity: f64| opacity > 0.997;
     let washed = washed(motion, look, music);
     if !covers(card) && !covers(washed) && !(scenic && covers(shows)) {
@@ -267,8 +298,14 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
         canvas.place(left, top, 1.0);
     }
     if let Some(behind) = scene.behind.filter(|_| card > 0.003) {
-        canvas.cells(all, radius, &behind.view.cells, behind.view.across, behind.view.size, card);
-        if behind.artist.is_none() {
+        let View { cells, across, size } = behind.view;
+        // A pet's floor goes from where the pill's picture has it to keeping to the bottom of the card.
+        let up = if behind.pet { lift(motion, behind.view, h) } else { 0.0 };
+        canvas.place(left, top + up * canvas.scale, 1.0);
+        canvas.cells(Rect { y: -up, ..all }, radius, cells, *across, *size, card);
+        canvas.place(left, top, 1.0);
+        // A pet's room has its own shade behind the words.
+        if behind.artist.is_none() && !behind.pet {
             // Darker behind the words, as the sky may be bright.
             let dim = [(0.0, 0xA000_0000), (0.5, 0x5000_0000), (1.0, 0xA000_0000)];
             canvas.shade(all, radius, true, &dim, None, card);
@@ -333,14 +370,14 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
             }
             (Surface::Notice, _) => {
                 if let Some(shown) = notice {
-                    notice_content(canvas, shown, opacity);
+                    notice_content(canvas, shown, own_w, hot == Some(Control::Dismiss), opacity);
                 }
             }
             // The timer alone, and in the circle the ring of its ticks.
-            (Surface::Timer, _) => timer_face(canvas, Face::Stacked, (18.0, 5.0, 76.0, 20.0), 12, timer.timer, now, opacity),
-            (Surface::SmallClock, _) if counts => timer_face(canvas, Face::Stacked, (18.0, 5.0, 76.0, 20.0), 12, timer.timer, now, opacity),
+            (Surface::Timer, _) => timer_face(canvas, Face::Stacked, (18.0, 5.0, 76.0, 20.0), 12, timer, now, opacity),
+            (Surface::SmallClock, _) if counts => timer_face(canvas, Face::Stacked, (18.0, 5.0, 76.0, 20.0), 12, timer, now, opacity),
             (Surface::Circle, _) if counts => {
-                timer_face(canvas, Face::Ring, (0.0, 0.0, own_w, own_h), 24, timer.timer, now, opacity);
+                timer_face(canvas, Face::Ring, (0.0, 0.0, own_w, own_h), 24, timer, now, opacity);
             }
             (Surface::Level | Surface::SmallLevel, _) => level_pill(canvas, surface, level, opacity),
             (Surface::LevelRing, _) => level_ring(canvas, level, opacity),
@@ -351,6 +388,15 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
                 match behind.artist {
                     Some(artist) => artist_card(canvas, clock, weather, artist, opacity),
                     None => {
+                        if behind.pet {
+                            // A shadow, as the room is bright: on a light ground white letters turn black.
+                            canvas.on_light = true;
+                            canvas.place(x, y + 1.2 * canvas.scale, zoom);
+                            clock_content(canvas, surface, clock, counts, weather, false, opacity * 0.6);
+                            canvas.text(today, (REGULAR, 12.0), TODAY, Align::Left, SOFT, opacity * 0.6);
+                            canvas.on_light = false;
+                            canvas.place(x, y, zoom);
+                        }
                         clock_content(canvas, surface, clock, counts, weather, false, opacity);
                         canvas.text(today, (REGULAR, 12.0), TODAY, Align::Left, SOFT, opacity);
                     }
@@ -372,7 +418,7 @@ pub fn draw(canvas: &mut Canvas, scene: Scene, view: Option<&mut View>) {
             _ => None,
         };
         if let Some((face, area)) = beside.filter(|_| counts) {
-            timer_face(canvas, face, area, 12, timer.timer, now, opacity);
+            timer_face(canvas, face, area, 12, timer, now, opacity);
         }
         if surface.is_card() && surface != Surface::Shelf {
             let more = if surface == Surface::MusicCard { motion.room.value } else { 0.0 };
@@ -441,15 +487,19 @@ pub(super) fn ground(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>
     if open <= 0.0 {
         return;
     }
-    let colour = music.map_or(NO_COVER, NowPlaying::colour);
+    let cover = music.and_then(|m| m.song.cover.as_deref());
+    let (colour, second) = cover.map_or((NO_COVER, NO_COVER), |c| (c.colour, c.second));
     let flat = |argb| [(0.0, argb), (1.0, argb)];
     match look.theme {
         Theme::Midnight => canvas.fill(all, radius, BLACK, open),
         Theme::Graphite => canvas.fill(all, radius, 0xFF1C_1C1E, open),
         Theme::Translucent => canvas.shade(all, radius, true, &flat(0xD014_1416), None, open),
-        // shortcut: from one colour of the cover, where Islet has two, find a second if it looks flat.
+        // From the cover's colour by its picture to its second by the bars, never far from the same
+        // lightness, as a darker middle looks like a patch.
         Theme::AlbumTint => {
-            let colours = [(0.0, 0.26), (0.45, 0.14), (0.68, 0.09), (1.0, 0.19)].map(|(at, light)| (at, tone(colour, light)));
+            let (left, right) = (tone(colour, 0.24), tone(second, 0.21));
+            let middle = halfway(colour, second, 0.19);
+            let colours = [(0.0, left), (0.5, middle), (1.0, right)];
             canvas.shade(all, radius, true, &colours, None, open);
         }
         // Lighter at the top, as if lit from above, and dark enough for white letters.
@@ -476,7 +526,7 @@ fn wash(canvas: &mut Canvas, music: &NowPlaying, look: Look, (w, h): (f64, f64),
     let side = w.max(h);
     let (x, y) = ((w - side) / 2.0, (h - side) / 2.0);
     canvas.place(left + x * canvas.scale, top + y * canvas.scale, 1.0);
-    canvas.soft_cells(Rect { x: -x, y: -y, w, h }, radius(w, h, look), &cover.wash, WASH, side / WASH as f64, opacity);
+    canvas.cells(Rect { x: -x, y: -y, w, h }, radius(w, h, look), &cover.wash, WASH, side / WASH as f64, opacity);
     canvas.place(left, top, 1.0);
 }
 
@@ -493,23 +543,38 @@ pub(super) fn gloss(canvas: &mut Canvas, look: Look, (w, h): (f64, f64), radius:
     canvas.shade(all, radius, false, &[(0.0, top), (1.0, bottom)], Some(1.0 / canvas.scale), look.docked);
 }
 
-fn notice_content(canvas: &mut Canvas, shown: &Shown, opacity: f64) {
-    let (w, h) = Surface::Notice.size();
+const NOTICE_TITLE: Font = (SEMIBOLD, 13.0);
+const NOTICE_MESSAGE: Font = (REGULAR, 12.0);
+
+/// How wide a notice is, for its words.
+pub fn notice_width(canvas: &mut Canvas, shown: &Shown) -> f64 {
+    let title = canvas.text_width(&shown.notice.title, NOTICE_TITLE);
+    let words = title.max(canvas.text_width(&shown.notice.message, NOTICE_MESSAGE));
+    // A unit to spare, or rounding may cut the last letter.
+    (NOTICE_WORDS + words.ceil() + 1.0 + NOTICE_END).clamp(NOTICE_WIDTHS.0, NOTICE_WIDTHS.1)
+}
+
+/// The sender's face, or else the app's picture, the words, and a button that puts it away.
+fn notice_content(canvas: &mut Canvas, shown: &Shown, w: f64, hot: bool, opacity: f64) {
+    let h = Surface::Notice.size().1;
     let (size, radius) = BADGE;
-    let badge = Rect { x: 14.0, y: (h - size) / 2.0, w: size, h: size };
-    match &shown.picture {
+    let badge = Rect { x: (h - size) / 2.0 + 2.0, y: (h - size) / 2.0, w: size, h: size };
+    match shown.face.as_ref().or(shown.picture.as_ref()) {
         Some(picture) => canvas.picture(picture, badge, opacity),
         None => {
             canvas.fill(badge, radius, shown.notice.colour, opacity);
-            canvas.text(&[shown.notice.icon], (ICONS, 20.0), badge, Align::Centre, WHITE, opacity);
+            canvas.text(&[shown.notice.icon], (ICONS, 16.0), badge, Align::Centre, WHITE, opacity);
         }
     }
-    let line = |y, h| Rect { x: 70.0, y, w: w - 90.0, h };
-    let app = Rect { w: w - 124.0, ..line(10.0, 16.0) };
-    canvas.text(&shown.notice.app, (REGULAR, 11.0), app, Align::Left, SOFT, opacity);
-    canvas.text(&[0x6E, 0x6F, 0x77], (REGULAR, 11.0), line(10.0, 16.0), Align::Right, SOFT, opacity); // "now"
-    canvas.text(&shown.notice.title, (SEMIBOLD, 13.5), line(27.0, 19.0), Align::Left, WHITE, opacity);
-    canvas.text(&shown.notice.message, (REGULAR, 12.5), line(46.0, 18.0), Align::Left, SOFT, opacity);
+    let line = Rect { x: NOTICE_WORDS, y: 9.0, w: w - NOTICE_WORDS - NOTICE_END, h: 18.0 };
+    canvas.text(&shown.notice.title, NOTICE_TITLE, line, Align::Left, WHITE, opacity);
+    canvas.text(&shown.notice.message, NOTICE_MESSAGE, Rect { y: 28.0, h: 17.0, ..line }, Align::Left, SOFT, opacity);
+    let (from_right, across) = CLOSE_BUTTON;
+    let close = Rect { x: w - from_right - across / 2.0, y: (h - across) / 2.0, w: across, h: across };
+    if hot {
+        canvas.fill(close, across / 2.0, 0x24FF_FFFF, opacity);
+    }
+    canvas.text(&[0xE711], (ICONS, 10.0), close, Align::Centre, if hot { WHITE } else { 0x90FF_FFFF }, opacity);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -528,11 +593,12 @@ fn timer_face(
     face: Face,
     (x, y, w, h): (f64, f64, f64, f64),
     ticks: usize,
-    timer: Timer,
+    view: TimerView,
     now: i64,
     opacity: f64,
 ) {
     const ROWS: f64 = 7.0;
+    let timer = view.timer;
     let left = timer.left(now);
     let text = if face == Face::Ring {
         short(left)
@@ -542,6 +608,9 @@ fn timer_face(
     let columns: usize = text.chars().filter_map(dots).map(|d| d[0].len() + 1).sum::<usize>().max(2) - 1;
     let columns = columns as f64;
     let ink = if matches!(timer, Timer::Paused { .. }) { 0xB3FF_FFFF } else { WHITE };
+    // A break's digits are green, darker on a light ground, where white has turned black.
+    let green = if canvas.on_light { 0x1B_7A3E } else { 0x9B_E8AE };
+    let digits = if view.on_break { ink & 0xFF00_0000 | green } else { ink };
     // Where the time goes, and how far apart its dots are.
     let row = (h * 0.2).max(4.0);
     let (step, place) = match face {
@@ -564,7 +633,7 @@ fn timer_face(
         for (down, line) in letter.iter().enumerate() {
             for (across, _) in line.match_indices('#') {
                 let dot = Rect { x: from + across as f64 * step, y: place.1 + down as f64 * step, w: step, h: step };
-                canvas.fill(dot, step / 2.0, ink, opacity);
+                canvas.fill(dot, step / 2.0, digits, opacity);
             }
         }
         from += (letter[0].len() + 1) as f64 * step;
@@ -618,7 +687,13 @@ pub fn timer_buttons(timer: Timer) -> &'static [(TimerButton, f64, f64)] {
 fn timer_row(canvas: &mut Canvas, view: TimerView, hot: Option<Control>, now: i64, opacity: f64) {
     let timer = view.timer;
     if timer != Timer::Idle {
-        timer_face(canvas, Face::Stacked, (22.0, TIMER_Y - 15.0, 132.0, 30.0), 24, timer, now, opacity);
+        timer_face(canvas, Face::Stacked, (22.0, TIMER_Y - 15.0, 132.0, 30.0), 24, view, now, opacity);
+    }
+    // Which part of a focus session it is, between the time and the buttons.
+    if let Some(focus) = view.focus {
+        let area = Rect { x: 160.0, y: TIMER_Y - 15.0, w: 70.0, h: 30.0 };
+        let text: Vec<u16> = focus.label().encode_utf16().collect();
+        canvas.text(&text, (SEMIBOLD, 11.5), area, Align::Centre, SOFT, opacity);
     }
     for &(button, x, w) in timer_buttons(timer) {
         let area = Rect { x: x - w / 2.0, y: TIMER_Y - 15.0, w, h: 30.0 };
@@ -627,6 +702,7 @@ fn timer_row(canvas: &mut Canvas, view: TimerView, hot: Option<Control>, now: i6
             TimerButton::Add(minutes) => format!("+{minutes}"),
             TimerButton::Chosen => format!("{}m", view.minutes),
             TimerButton::StartChosen => "Start".into(),
+            TimerButton::Focus => "Focus".into(),
             _ => String::new(),
         };
         let is_hot = hot == Some(Control::Timer(button));
@@ -678,19 +754,58 @@ pub fn redraw_bars(canvas: &mut Canvas, motion: &Motion, look: Look, music: &Now
     canvas.place(left, top, 1.0);
     let (w, h) = (count as f64 * (width + gap) + 2.0, width + grows + 2.0);
     let area = Rect { x: right - w + 1.0, y: middle - h / 2.0, w, h };
-    canvas.wipe(area);
     let all = stretched(motion, 0.0);
     let radius = radius(all.0, all.1, look);
     let washed = washed(motion, look, Some(music));
-    if washed < 1.0 {
-        ground(canvas, look, Some(music), all, radius);
-    }
-    if washed > 0.0 {
-        wash(canvas, music, look, all, (left, top), washed);
-    }
-    gloss(canvas, look, all, radius);
+    let bare = |canvas: &mut Canvas, area: Rect| {
+        canvas.wipe(area);
+        if washed < 1.0 {
+            ground(canvas, look, Some(music), all, radius);
+        }
+        if washed > 0.0 {
+            wash(canvas, music, look, all, (left, top), washed);
+        }
+        gloss(canvas, look, all, radius);
+    };
+    bare(canvas, area);
     bars(canvas, music, place, 1.0);
-    area
+    // The pet on the line moves with the bars too, but only when its pose changes is there anything to do.
+    let now = pose(music.song.timeline.playing, &music.bars);
+    let was = music.drawn.get().filter(|_| surface == Surface::MusicCard);
+    let (Some(pet), Some((done, _))) = (music.pet, was.filter(|was| was.1 != now)) else { return area };
+    // Room for the largest its cells can be, and the line under it.
+    let (across, cells) = tiny(pet, now);
+    let (wide, high) = (across as f64 * PET_MOST, (cells.len() / across) as f64 * PET_MOST);
+    let (room, middle) = (motion.room.value, pet_on_line(across, done));
+    let own = Rect { x: middle - wide / 2.0, y: LINE_Y - 2.0 - high + room, w: wide, h: high + 5.0 };
+    bare(canvas, own);
+    canvas.place(left, top + room * canvas.scale, 1.0);
+    progress(canvas, done, 1.0);
+    canvas.blocks((middle, LINE_Y - 2.0), &cells, across, PET_CELL, 1.0);
+    canvas.place(left, top, 1.0);
+    music.drawn.set(Some((done, now)));
+    // Both, as one area for Windows.
+    let (x, y) = (area.x.min(own.x), area.y.min(own.y));
+    Rect { x, y, w: (area.x + area.w).max(own.x + own.w) - x, h: (area.y + area.h).max(own.y + own.h) - y }
+}
+
+/// A cell of the tiny pet, in units, and the most a whole number of pixels can make of it.
+const PET_CELL: f64 = 1.3;
+const PET_MOST: f64 = 2.0;
+
+/// The tiny pet's middle: at the end of the played part, but never past the line's ends.
+fn pet_on_line(across: usize, done: f64) -> f64 {
+    let half = across as f64 * PET_CELL / 2.0;
+    (LINE.0 + (LINE.1 - LINE.0) * done).clamp(LINE.0 + half, LINE.1 - half)
+}
+
+/// The progress line, played up to `done`, from 0 to 1.
+fn progress(canvas: &mut Canvas, done: f64, opacity: f64) {
+    let track = Rect { x: LINE.0, y: LINE_Y - 2.5, w: LINE.1 - LINE.0, h: 5.0 };
+    canvas.fill(track, 2.5, 0x2EFF_FFFF, opacity);
+    if track.w * done > 0.5 {
+        canvas.fill(Rect { w: track.w * done, ..track }, 2.5, 0xE6FF_FFFF, opacity);
+    }
 }
 
 /// The bars' right end and middle, their width and gap, and how much they can grow.
@@ -858,15 +973,19 @@ fn card_controls(canvas: &mut Canvas, music: &NowPlaying, level: &Level, hot: Op
     }
     let all = opacity;
     let opacity = opacity * (1.0 - row);
-    canvas.fill(track, 2.5, 0x2EFF_FFFF, opacity);
     // Live streams have no length.
     let duration = song.timeline.duration;
+    let at = music.seeking.map_or(song.timeline.at(now), |place| (place * duration as f64) as i64);
+    let done = if duration > 0 { (at as f64 / duration as f64).clamp(0.0, 1.0) } else { 0.0 };
+    progress(canvas, done, opacity);
+    // The volume takes the line, and the pet on it, away.
+    let pose = pose(song.timeline.playing, &music.bars);
+    music.drawn.set(music.pet.filter(|_| row <= 0.003).map(|_| (done, pose)));
+    if let Some(pet) = music.pet {
+        let (across, cells) = tiny(pet, pose);
+        canvas.blocks((pet_on_line(across, done), LINE_Y - 2.0), &cells, across, PET_CELL, opacity);
+    }
     if duration > 0 {
-        let at = music.seeking.map_or(song.timeline.at(now), |place| (place * duration as f64) as i64);
-        let done = track.w * at as f64 / duration as f64;
-        if done > 0.5 {
-            canvas.fill(Rect { w: done, ..track }, 2.5, 0xE6FF_FFFF, opacity);
-        }
         for (text, align) in
             [(TimeText::new(at, false), Align::Left), (TimeText::new(duration - at, true), Align::Right)]
         {
@@ -1032,7 +1151,6 @@ mod tests {
     use super::*;
     use crate::draw::shelf::{Card, Tile, two_lines};
     use crate::watch::media::Cover;
-    use crate::watch::notices::Opens;
     use islet_core::alerts::{Battery, Kind};
     use islet_core::clock::Now;
     use islet_core::playback::Timeline;
@@ -1143,7 +1261,7 @@ mod tests {
         let titles = ["Kingston", "I Should've Known Better Than to Write a Title This Long", "क्षितिज 米津玄師", ""];
         let draw = |title: &str, look, timer| {
             let (mut canvas, music) = (Canvas::new(w, h, 2.0).unwrap(), song(title));
-            let timer = TimerView { timer, minutes: 15, alert: Alert::Fade };
+            let timer = TimerView { timer, minutes: 15, alert: Alert::Fade, focus: None, on_break: false };
             draw(&mut canvas, Scene { look, timer, ..scene(&motion, &clock, &music, &level) }, None);
             canvas
         };
@@ -1161,6 +1279,26 @@ mod tests {
         let counting = Timer::start(300 * SECOND, 0);
         let [with, without] = ["Kingston", ""].map(|title| draw(title, OPEN, counting));
         assert!(same(&with, &without, 0, with.width));
+    }
+
+    #[test]
+    fn the_rain_notice_and_another_songs_name_have_pictures() {
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (clock, level) = (Clock::default(), Level::new());
+        let save = |name: &str, surface: Surface, music: &NowPlaying, notice: Option<&Shown>| {
+            let (w, h) = surface.size();
+            let mut canvas = Canvas::new(w, h, 2.0).unwrap();
+            let motion = Motion::new(surface, 1.0);
+            draw(&mut canvas, Scene { notice, ..scene(&motion, &clock, music, &level) }, None);
+            canvas.save(&folder.join(format!("{name}.png"))).unwrap();
+        };
+        let music = song("Kingston");
+        save("PeekFrom", Surface::TinyMusic, &music, None);
+        save("PeekName", Surface::Music, &music, None);
+        let notice = Shown::new(Notice::rain("Rain in about 20 minutes", "Kathmandu"));
+        save("RainNotice", Surface::Notice, &music, Some(&notice));
     }
 
     #[test]
@@ -1184,7 +1322,7 @@ mod tests {
                 let (w, h) = Surface::SmallClock.size();
                 let mut canvas = Canvas::new(w, h, 2.0).unwrap();
                 let look = Look { on_light: light, docked: 1.0, theme: Theme::Midnight, lit: false, smooth: false };
-                let view = TimerView { timer, minutes: 15, alert: Alert::Bloom };
+                let view = TimerView { timer, minutes: 15, alert: Alert::Bloom, focus: None, on_break: false };
                 draw(&mut canvas, Scene { weather: outside, timer: view, look, in_clock: true, ..scene(&motion, &clock, &song("Song"), &Level::new()) }, None);
                 canvas.save(&folder.join(format!("SmallClock{name}{format}.png"))).unwrap();
             }
@@ -1222,7 +1360,7 @@ mod tests {
                 motion.finish();
                 let (w, h) = motion.size_of(surface);
                 let mut canvas = Canvas::new(w, h, 2.0).unwrap();
-                let view = TimerView { timer, minutes: 15, alert: Alert::Bloom };
+                let view = TimerView { timer, minutes: 15, alert: Alert::Bloom, focus: None, on_break: false };
                 draw(&mut canvas, Scene { timer: view, ..scene(&motion, &clock, &music, &level) }, None);
                 canvas.save(&folder.join(format!("Timer{name}{surface:?}.png"))).unwrap();
                 let all = (0..canvas.height).flat_map(|y| (0..canvas.width).map(move |x| (x, y)));
@@ -1235,6 +1373,40 @@ mod tests {
                 }
                 let edge = canvas.pixel(canvas.width / 2, canvas.height - 4) & 0xFF;
                 assert_eq!(edge > 0xF0, name == "Ringing", "{name} {surface:?}: {edge}");
+            }
+        }
+    }
+
+    /// Saves a focus session's button, its parts on the card, and a break in the pill and circle.
+    #[test]
+    fn a_focus_session_names_its_part_and_a_break_is_green() {
+        use islet_core::focus::on_break;
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut clock = Clock::default();
+        clock.update(Now { month: 10, day: 29, weekday: 3, hour: 22, minute: 42, hours24: false });
+        let (music, level) = (song("Song"), Level::new());
+        let running = Timer::Running { ends: 270 * SECOND, total: 300 * SECOND };
+        let work = Focus { round: 2, rest: false };
+        let rest = Focus { round: 2, rest: true };
+        let shapes = [Surface::ClockCard, Surface::MusicCard, Surface::Timer, Surface::Circle, Surface::Clock, Surface::SmallMusic];
+        for (name, timer, focus) in [("Button", Timer::Idle, None), ("Work", running, Some(work)), ("Break", running, Some(rest))] {
+            for surface in shapes {
+                if timer == Timer::Idle && !surface.is_card() {
+                    continue;
+                }
+                let mut motion = Motion::new(surface, 1.0);
+                motion.make_room(0.0, TIMER_ROOM, false);
+                motion.finish();
+                let (w, h) = motion.size_of(surface);
+                let mut canvas = Canvas::new(w, h, 2.0).unwrap();
+                let view = TimerView { timer, minutes: 15, alert: Alert::Fade, focus, on_break: on_break(timer, focus) };
+                draw(&mut canvas, Scene { timer: view, ..scene(&motion, &clock, &music, &level) }, None);
+                canvas.save(&folder.join(format!("Focus{name}{surface:?}.png"))).unwrap();
+                let all = (0..canvas.height).flat_map(|y| (0..canvas.width).map(move |x| (x, y)));
+                let green = all.filter(|&(x, y)| canvas.pixel(x, y) == 0xFF9B_E8AE).count();
+                assert_eq!(green > 3, name == "Break", "{name} {surface:?}: {green}");
             }
         }
     }
@@ -1290,7 +1462,7 @@ mod tests {
         let (clock, music, mut level) = (Clock::default(), song("Song"), Level::new());
         let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         let message = "An invented message 🎉 क्षितिज that is much longer than the room there is for it on the island";
-        let shown = Shown::new(Notice { title: utf16("Someone"), message: utf16(message), app: utf16("WhatsApp"), icon: 0xE8BD, colour: 0xFF25_D366, picture: None, opens: Opens::Nothing, file: None });
+        let shown = Shown::new(Notice { title: utf16("Someone"), message: utf16(message), icon: 0xE8BD, colour: 0xFF25_D366, face: None, picture: None, opens: Opens::Nothing, file: None });
         level.device("Wireless headphones", Change::Connected, Some((0xE7F6, 100)));
         level.finish();
         level.row.snap(1.0);
@@ -1302,6 +1474,70 @@ mod tests {
             canvas.save(&folder.join(format!("Alert{surface:?}.png"))).unwrap();
             // Nothing touches the right end.
             assert!((10..canvas.height - 10).all(|y| canvas.pixel(canvas.width - 5, y) & 0xFF_FFFF == 0 || surface == Surface::LevelRing));
+        }
+
+        // Notices, each as wide as its words.
+        let chat = |title: &str, message: &str, face: bool, scale: f64| {
+            let side = (BADGE.0 * scale).round() as usize;
+            let far = |i: usize| ((i % side) as f64 + 0.5 - side as f64 / 2.0).hypot((i / side) as f64 + 0.5 - side as f64 / 2.0);
+            // Two colours, cut round.
+            let head = (0..side * side).map(|i| match far(i) {
+                d if d > side as f64 / 2.0 => 0,
+                _ if i / side < side / 2 => 0xFFE8_A87C,
+                _ => 0xFF3D_6A8A,
+            });
+            Notice {
+                title: utf16(title),
+                message: utf16(message),
+                face: face.then(|| (side, head.collect())),
+                picture: None,
+                icon: 0xE8BD,
+                colour: 0xFF25_D366,
+                opens: Opens::Nothing,
+                file: None,
+            }
+        };
+        for scale in [1.0, 2.0] {
+            let long = "An invented title that is far too long to ever fit on the island, however wide";
+            let cases = [
+                ("Face", chat("Maya Shrestha", "Are we still on for eight tonight?", true, scale), false),
+                ("NoFace", chat("Maya Shrestha", "Are we still on for eight tonight?", false, scale), false),
+                ("Long", chat(long, message, true, scale), false),
+                ("Short", chat("Ma", "ok", true, scale), false),
+                ("Hot", chat("Ma", "ok", true, scale), true),
+                ("Scripts", chat("क्षितिज श्रेष्ठ 🎉", "مرحبا، هل نلتقي الليلة؟ gjpqy ÅÉ", true, scale), false),
+                ("Battery", Notice::low_battery(&Battery { name: "Buds".into(), percent: 9, kind: Kind::Headphones }), false),
+                ("Rain", Notice::rain("Rain in about 20 minutes", "Kathmandu"), false),
+                ("Update", Notice::update(islet_core::release::Version(0, 4, 3)), false),
+                ("Screenshot", Notice::screenshot("a.png".into(), (1, vec![0xFF88_8888]), true), false),
+                ("Keys", Notice::keys_taken("Win + V"), false),
+                ("Day", Notice { icon: 0xE8D6, colour: 0xFF1D_B954, ..chat("2 h 14 min of music today", "Mostly Faye Webster · top song: Kingston", false, scale) }, false),
+                ("Year", Notice { icon: 0xE8D6, colour: 0xFF1D_B954, ..chat("Your 2026 in music is here", "48,214 minutes, mostly Faye Webster", false, scale) }, false),
+            ];
+            for (name, notice, hot) in cases {
+                let shown = Shown::new(notice);
+                let mut canvas = Canvas::new(NOTICE_WIDTHS.1, 54.0, scale).unwrap();
+                let w = notice_width(&mut canvas, &shown);
+                assert!((NOTICE_WIDTHS.0..=NOTICE_WIDTHS.1).contains(&w), "{name} is {w} wide");
+                let mut motion = Motion::new(Surface::Notice, 1.0);
+                motion.widen(w, false);
+                let mut canvas = Canvas::new(w, 54.0, scale).unwrap();
+                let hot = hot.then_some(Control::Dismiss);
+                draw(&mut canvas, Scene { notice: Some(&shown), hot, ..scene(&motion, &clock, &music, &level) }, None);
+                canvas.save(&folder.join(format!("Notice{name}{scale}.png"))).unwrap();
+                // Between the words and the button there's nothing.
+                let (from_right, across) = CLOSE_BUTTON;
+                let gap = ((w - NOTICE_END) * scale).ceil() as i32..((w - from_right - across / 2.0) * scale) as i32;
+                assert!(!gap.is_empty(), "no room before the button");
+                for (x, y) in gap.flat_map(|x| (8..canvas.height - 8).map(move |y| (x, y))) {
+                    assert_eq!(canvas.pixel(x, y) & 0xFF_FFFF, 0, "{name} runs under the button at {x},{y}");
+                }
+                match name {
+                    "Short" => assert_eq!(w, NOTICE_WIDTHS.0),
+                    "Long" => assert_eq!(w, NOTICE_WIDTHS.1),
+                    _ => println!("{name}: {w}"),
+                }
+            }
         }
     }
 
@@ -1383,7 +1619,7 @@ mod tests {
             music: Some(music),
             level,
             notice: None,
-            timer: TimerView { timer: Timer::Idle, minutes: 15, alert: Alert::Fade },
+            timer: TimerView { timer: Timer::Idle, minutes: 15, alert: Alert::Fade, focus: None, on_break: false },
             hot: Some(Control::PlayPause),
             lyrics: None,
             now: 0,
@@ -1442,6 +1678,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Saves the pills in the album tint of several covers, to look at: one cover a row.
+    #[test]
+    fn the_album_tint_runs_between_the_covers_two_colours() {
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut clock = Clock::default();
+        clock.update(Now { month: 9, day: 30, weekday: 3, hour: 22, minute: 42, hours24: true });
+        let level = Level::new();
+        // Each cover's two colours, the first on most of it. The last row has none.
+        let covers = [
+            Some((0xFFDC_1E28, 0xFF1E_3CDC)), Some((0xFFEB_7A14, 0xFF0F_9E9A)), Some((0xFF2F_A84F, 0xFF2F_A84F)),
+            Some((0xFF11_1111, 0xFFEE_EEEE)), None,
+        ];
+        let pills = [Surface::Music, Surface::MusicControls, Surface::Clock, Surface::Circle];
+        let (wide, high) = pills.iter().map(|p| p.size()).fold((0.0, 0.0_f64), |(w, h), p| (w + p.0 + 12.0, h.max(p.1)));
+        let mut sheet = Canvas::new(wide + 12.0, (high + 12.0) * covers.len() as f64 + 12.0, 2.0).unwrap();
+        sheet.clear((0.0, 0.0));
+        sheet.fill(Rect { x: 0.0, y: 0.0, w: 2000.0, h: 2000.0 }, 0.0, 0xFF6E_7078, 1.0);
+        for (row, paint) in covers.into_iter().enumerate() {
+            let mut music = song("A song");
+            music.song.cover = paint.map(|(most, rest)| {
+                let pictures = [48, 112, 32].map(|size: usize| (size, (0..size * size).map(|i| if i % size * 5 < size * 3 { most } else { rest }).collect::<Vec<_>>()));
+                let (colour, second) = islet_core::cover::colours(&pictures[1].1, 112);
+                Cover { second, ..Cover::test(pictures, colour) }.into()
+            });
+            let mut music = NowPlaying::new(music.song);
+            music.bars = [0.9, 1.0, 0.7, 0.5, 0.6, 0.3, 0.0];
+            let mut left = 12.0;
+            for surface in pills {
+                let (w, h) = surface.size();
+                let motion = Motion::new(surface, 1.0);
+                let mut canvas = Canvas::new(w, h, 2.0).unwrap();
+                let look = Look { theme: Theme::AlbumTint, ..OPEN };
+                draw(&mut canvas, Scene { look, ..scene(&motion, &clock, &music, &level) }, None);
+                // Over the sheet's grey here, as cells take no notice of what's see-through.
+                let all = (0..canvas.height).flat_map(|y| (0..canvas.width).map(move |x| (x, y)));
+                let pixels: Vec<u32> = all.map(|(x, y)| canvas.pixel(x, y)).map(|p| blend(0xFF6E_7078, p, f64::from(p >> 24) / 255.0)).collect();
+                // Cells start at the units' own corner, so that is moved to the pill's place.
+                sheet.place(left * 2.0, (12.0 + row as f64 * (high + 12.0)) * 2.0, 1.0);
+                sheet.cells(Rect { x: 0.0, y: 0.0, w, h }, 0.0, &pixels, canvas.width as usize, 0.5, 1.0);
+                left += w + 12.0;
+            }
+        }
+        sheet.save(&folder.join("AlbumTintSheet.png")).unwrap();
     }
 
     /// Saves the open music card on the cover itself, to look at: whole, half open, and with room for lyrics.
@@ -1528,7 +1811,7 @@ mod tests {
                     let mut view = View { cells: vec![0; wide * high], across: wide, size: 1.0 / SCALE };
                     islet_core::scene::paint_scene(&mut view.cells, wide, &weather, 60_000.0, (90.0, 90.0));
                     let motion = Motion::new(surface, 1.0);
-                    let timer = TimerView { timer: if surface == Surface::Timer { running } else { Timer::Idle }, minutes: 15, alert: Alert::Fade };
+                    let timer = TimerView { timer: if surface == Surface::Timer { running } else { Timer::Idle }, minutes: 15, alert: Alert::Fade, focus: None, on_break: false };
                     let mut canvas = Canvas::new(w, h, SCALE).unwrap();
                     draw(&mut canvas, Scene { look, timer, weather: Some(&outside), in_clock: true, ..scene(&motion, &clock, &music, &level) }, scenic.then_some(&mut view));
                     lay(&canvas, column + 1, row);
@@ -1593,13 +1876,13 @@ mod tests {
             let cover = Picture::new(53, paint(53)).unwrap();
             let (across, down) = (BEHIND.0 as usize, BEHIND.1 as usize);
             let view = View { cells: islet_core::cover::backdrop(&paint(192), 192, across, down, crate::keep::BLUR), across, size: 1.0 };
-            save(file, Behind { view: &view, artist: Some((&cover, &name, &heard)) });
+            save(file, Behind { view: &view, artist: Some((&cover, &name, &heard)), pet: false });
         }
         for (file, code, now) in [("SkyDay", 1, 34_000.0), ("SkyDusk", 2, 64_000.0), ("SkyNight", 0, 80_000.0), ("SkyRain", 63, 43_000.0)] {
             let weather = islet_core::weather::Weather { temperature: 9.0, code, wind: 15.0, cloud: 20.0, is_day: now < 64_800.0, sunrise: 21_600, sunset: 64_800 };
             let mut view = View { cells: vec![0; 220 * 105], across: 220, size: 2.0 };
             islet_core::scene::paint_scene(&mut view.cells, 220, &weather, now, (100.0, 45.0));
-            save(file, Behind { view: &view, artist: None });
+            save(file, Behind { view: &view, artist: None, pet: false });
         }
     }
 
@@ -1621,19 +1904,229 @@ mod tests {
                 let ((w, h), motion) = (surface.size(), Motion::new(surface, 1.0));
                 let (across, down) = ((w / cell).ceil() as usize, (h / cell).ceil() as usize);
                 let mut view = View { cells: vec![0; across * down], across, size: cell };
-                paint_pet(&mut view.cells, across, pet, &weather, now, (clear.0 / cell, clear.1 / cell));
+                paint_pet(&mut view.cells, across, pet, &weather, now, (clear.0 / cell, clear.1 / cell), Default::default());
                 let mut canvas = Canvas::new(w, h, 1.158).unwrap();
                 let card = surface == Surface::ClockCard;
+                if card {
+                    crate::place::paint_card_pet(&mut view, pet, &weather, now, &motion, (1.158, 1.158), Default::default());
+                }
                 let look = Look { docked: f64::from(!card), smooth: !card, ..OPEN };
                 let shown = Scene { look, weather: Some(&outside), in_clock: true, ..scene(&motion, &clock, &music, &level) };
                 if card {
-                    draw(&mut canvas, Scene { behind: Some(Behind { view: &view, artist: None }), ..shown }, None);
+                    draw(&mut canvas, Scene { behind: Some(Behind { view: &view, artist: None, pet: true }), ..shown }, None);
                 } else {
                     draw(&mut canvas, shown, Some(&mut view));
                 }
                 canvas.save(&folder.join(format!("{name}{surface:?}.png"))).unwrap();
             }
         }
+    }
+
+    /// Saves moments of the pill opening into the card with a pet behind, to look at.
+    #[test]
+    fn the_pet_opens_with_the_card() {
+        use crate::place::paint_card_pet;
+        use islet_core::pets::{Pet, paint_pet};
+        crate::draw::canvas::start().unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut clock = Clock::default();
+        clock.update(Now { month: 9, day: 30, weekday: 3, hour: 22, minute: 42, hours24: true });
+        let (music, level) = (song("A song"), Level::new());
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let outside = Outside { icon: 0xE753, temperature: utf16("21°"), words: utf16("Clear · Kathmandu") };
+        let weather = islet_core::weather::Weather { temperature: 21.0, code: 0, wind: 9.0, cloud: 20.0, is_day: true, sunrise: 21_600, sunset: 64_800 };
+        const SCALE: f64 = 1.158;
+        const FRAMES: [usize; 6] = [2, 5, 8, 11, 16, 60];
+        let (wide, high) = (500, 195);
+        let mut sheet = Canvas::new(f64::from(wide * 2), f64::from(high * 6), 1.0).unwrap();
+        sheet.clear((0.0, 0.0));
+        // The pill's own, as the app paints it.
+        let pill = |pet, now| {
+            let size = (1.7 * SCALE).round() / SCALE;
+            let (across, down) = ((210.0 / size).ceil() as usize, (38.0 / size).ceil() as usize);
+            let mut view = View { cells: vec![0; across * down], across, size };
+            paint_pet(&mut view.cells, across, pet, &weather, now, (50.0 / size, 42.0 / size), Default::default());
+            view
+        };
+        for (column, (pet, now)) in [(Pet::Cat, 70_001.0), (Pet::Dog, 43_205.0)].into_iter().enumerate() {
+            // Before it opens, the one picture is the pill's own, so nothing jumps when it takes over.
+            let mut first = View { cells: vec![], across: 0, size: 1.0 };
+            paint_card_pet(&mut first, pet, &weather, now, &Motion::new(Surface::Clock, 1.0), (SCALE, SCALE), Default::default());
+            assert!(first.cells == pill(pet, now).cells && first.size == pill(pet, now).size);
+            let mut canvas = Canvas::new(430.0, 166.0, SCALE).unwrap();
+            let mut motion = Motion::new(Surface::Clock, 0.85);
+            motion.change(Surface::ClockCard, true);
+            let mut row = 0;
+            for frame in 1..=60 {
+                motion.step(1.0 / 60.0);
+                if !FRAMES.contains(&frame) {
+                    continue;
+                }
+                let mut card = View { cells: vec![], across: 0, size: 1.0 };
+                paint_card_pet(&mut card, pet, &weather, now, &motion, (SCALE, SCALE), Default::default());
+                let mut pill = pill(pet, now);
+                let open = motion.behind() * motion.behind_card() > 0.003;
+                let view = (motion.behind_card() < 0.997).then_some(&mut pill);
+                let at = (((430.0 - motion.width.value) / 2.0 * SCALE).floor(), 4.0);
+                let behind = open.then_some(Behind { view: &card, artist: None, pet: true });
+                let today = utf16("Most played today · 1 h 12 min of music");
+                let shown = Scene { at, behind, weather: Some(&outside), today: &today, in_clock: true, ..scene(&motion, &clock, &music, &level) };
+                draw(&mut canvas, shown, view);
+                // The pill's picture never shows through: any other in its place looks the same.
+                if open && motion.behind_card() < 0.997 {
+                    let mut other = View { cells: vec![0xFFFF_00FF; pill.cells.len()], ..pill };
+                    let seen: Vec<_> = (0..canvas.width * canvas.height).map(|i| canvas.pixel(i % canvas.width, i / canvas.width)).collect();
+                    draw(&mut canvas, shown, Some(&mut other));
+                    assert!(seen.iter().enumerate().all(|(i, &p)| canvas.pixel(i as i32 % canvas.width, i as i32 / canvas.width) == p), "frame {frame}");
+                }
+                // Over grey, so the island's edge shows.
+                let cells: Vec<u32> = (0..wide * high).map(|i| {
+                    let (x, y) = (i % wide, i / wide);
+                    let seen = if x < canvas.width && y < canvas.height { canvas.pixel(x, y) } else { 0 };
+                    let [alpha, red, green, blue] = seen.to_be_bytes();
+                    let over = |c: u8| (u32::from(c) + 0x80 * u32::from(255 - alpha) / 255).min(255);
+                    over(red) << 16 | over(green) << 8 | over(blue)
+                }).collect();
+                let area = Rect { x: 0.0, y: 0.0, w: f64::from(wide), h: f64::from(high) };
+                sheet.place(f64::from(column as i32 * wide), f64::from(row * high), 1.0);
+                sheet.cells(area, 0.0, &cells, wide as usize, 1.0, 1.0);
+                row += 1;
+            }
+        }
+        sheet.save(&folder.join("PetsOpening.png")).unwrap();
+    }
+
+    /// A sheet of pictures, each over grey so the island's edge shows.
+    struct Sheet {
+        canvas: Canvas,
+        cell: (i32, i32),
+        across: i32,
+    }
+
+    impl Sheet {
+        fn new((wide, high): (i32, i32), across: i32, count: i32) -> Self {
+            let (w, h) = (wide * across, high * ((count + across - 1) / across));
+            let mut canvas = Canvas::new(w.into(), h.into(), 1.0).unwrap();
+            canvas.clear((0.0, 0.0));
+            canvas.fill(Rect { x: 0.0, y: 0.0, w: w.into(), h: h.into() }, 0.0, 0xFF80_8080, 1.0);
+            Self { canvas, cell: (wide, high), across }
+        }
+
+        /// The part of `from` that's this many pixels, from `left` and `top`, as the `i`th.
+        fn put(&mut self, i: i32, from: &Canvas, (left, top): (i32, i32)) {
+            let (wide, high) = self.cell;
+            let cells: Vec<u32> = (0..wide * high).map(|n| {
+                let (x, y) = (left + n % wide, top + n / wide);
+                let seen = if x < from.width && y < from.height { from.pixel(x, y) } else { 0 };
+                let [alpha, red, green, blue] = seen.to_be_bytes();
+                let over = |c: u8| (u32::from(c) + 0x80 * u32::from(255 - alpha) / 255).min(255);
+                over(red) << 16 | over(green) << 8 | over(blue)
+            }).collect();
+            self.canvas.place(f64::from(i % self.across * wide), f64::from(i / self.across * high), 1.0);
+            let area = Rect { x: 0.0, y: 0.0, w: wide.into(), h: high.into() };
+            self.canvas.cells(area, 0.0, &cells, wide as usize, 1.0, 1.0);
+        }
+
+        fn save(&self, name: &str) {
+            let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
+            std::fs::create_dir_all(&folder).unwrap();
+            self.canvas.save(&folder.join(format!("{name}.png"))).unwrap();
+        }
+    }
+
+    /// Saves the open clock with each pet asleep, just petted and with the hearts on their way, to look at.
+    #[test]
+    fn petting_shows_hearts_and_wakes_the_pet() {
+        use islet_core::pets::{Mood, Pet};
+        crate::draw::canvas::start().unwrap();
+        let mut clock = Clock::default();
+        clock.update(Now { month: 9, day: 30, weekday: 3, hour: 22, minute: 42, hours24: true });
+        let (music, level) = (song("A song"), Level::new());
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let outside = Outside { icon: 0xE753, temperature: utf16("21°"), words: utf16("Clear · Kathmandu") };
+        let today = utf16("Most played today · 1 h 12 min of music");
+        let motion = Motion::new(Surface::ClockCard, 1.0);
+        let moods = [(false, None), (true, Some(0.4)), (true, Some(0.9)), (true, None)];
+        // By day and by night, as the dog is up or under its tree.
+        let looks = [(Pet::Cat, 70_001.0), (Pet::Dog, 43_205.0), (Pet::Dog, 80_000.0), (Pet::Dog, 43_202.0)];
+        let mut sheet = Sheet::new((500, 225), 4, 16);
+        for (row, (pet, now)) in looks.into_iter().enumerate() {
+            let weather = islet_core::weather::Weather { temperature: 21.0, code: 0, wind: 9.0, cloud: 20.0, is_day: now < 64_800.0, sunrise: 21_600, sunset: 64_800 };
+            for (column, (awake, hearts)) in moods.into_iter().enumerate() {
+                let mut view = View { cells: vec![], across: 0, size: 1.0 };
+                crate::place::paint_card_pet(&mut view, pet, &weather, now, &motion, (1.25, 1.25), Mood { awake, hearts });
+                let mut canvas = Canvas::new(400.0, 180.0, 1.25).unwrap();
+                let behind = Some(Behind { view: &view, artist: None, pet: true });
+                // The last without the line about today, which lies over the pet's face.
+                let today: &[u16] = if column < 3 { &today } else { &[] };
+                draw(&mut canvas, Scene { behind, weather: Some(&outside), today, ..scene(&motion, &clock, &music, &level) }, None);
+                sheet.put((row * 4 + column) as i32, &canvas, (0, 0));
+            }
+        }
+        sheet.save("PetHearts");
+    }
+
+    /// Saves the tiny pets on the song's line, everywhere they go, to look at.
+    #[test]
+    fn a_tiny_pet_sits_on_the_songs_line() {
+        use islet_core::pets::{Pet, Pose, tiny};
+        crate::draw::canvas::start().unwrap();
+        let (clock, level) = (Clock::default(), Level::new());
+        let lines = [lyric(55, "An invented line before it"), lyric(63, "The line being sung just now"), lyric(70, "And the one after, quite long too")];
+        // A white cover makes the brightest wash there can be.
+        let white = [48, 112, 32].map(|size: usize| (size, vec![0xFFFF_FFFF; size * size]));
+        let white: std::sync::Arc<Cover> = Cover::test(white, 0xFFFF_E080).into();
+        for (pet, theme) in [(Pet::Cat, Theme::Midnight), (Pet::Cat, Theme::AlbumTint), (Pet::Dog, Theme::Midnight), (Pet::Dog, Theme::AlbumTint)] {
+            let mut sheet = Sheet::new((500, 340), 3, 12);
+            let mut i = 0;
+            for style in [Style::None, Style::Stage] {
+                for playing in [true, false] {
+                    for place in [0.03, 0.5, 0.97] {
+                        let mut music = song("A song");
+                        if theme == Theme::AlbumTint {
+                            music.update(Song { cover: Some(white.clone()), ..music.song.clone() });
+                        }
+                        (music.pet, music.song.timeline.playing) = (Some(pet), playing);
+                        music.song.timeline.position = (200.0 * place) as i64 * SECOND;
+                        music.bars = if playing { music.bars } else { [0.0; BARS] };
+                        let mut canvas = Canvas::new(400.0, 172.0 + style.room(), 1.25).unwrap();
+                        let mut motion = Motion::new(Surface::MusicCard, 1.0);
+                        motion.make_room(style.room(), 0.0, false);
+                        let mut stage = Stage::new(style);
+                        if style != Style::None {
+                            stage.follow(&lines, 65 * SECOND, |l| canvas.text_height(&l.text, lyrics_font(style), LYRICS.2));
+                            stage.shown.snap(1.0);
+                        }
+                        let lyrics = (style != Style::None).then_some((&lines[..], &stage));
+                        draw(&mut canvas, Scene { lyrics, look: Look { theme, ..OPEN }, ..scene(&motion, &clock, &music, &level) }, None);
+                        sheet.put(i, &canvas, (0, 0));
+                        i += 1;
+                    }
+                }
+            }
+            sheet.save(&format!("Line{pet:?}{theme:?}"));
+        }
+        // The sprites, large.
+        let poses = [
+            Pose::Sits { nod: false, tail: false },
+            Pose::Sits { nod: true, tail: false },
+            Pose::Sits { nod: false, tail: true },
+            Pose::Asleep,
+        ];
+        let mut sheet = Sheet::new((200, 130), 4, 16);
+        for (row, (pet, under)) in [(Pet::Cat, 0xFF00_0000), (Pet::Dog, 0xFF00_0000), (Pet::Cat, 0xFFD8_D0C0), (Pet::Dog, 0xFFD8_D0C0)].into_iter().enumerate() {
+            for (column, pose) in poses.into_iter().enumerate() {
+                let mut canvas = Canvas::new(200.0, 130.0, 1.0).unwrap();
+                canvas.clear((0.0, 0.0));
+                canvas.fill(Rect { x: 0.0, y: 0.0, w: 200.0, h: 130.0 }, 0.0, under, 1.0);
+                canvas.fill(Rect { x: 0.0, y: 112.0, w: 200.0, h: 10.0 }, 0.0, 0xFF90_9090, 1.0);
+                let (across, cells) = tiny(pet, pose);
+                canvas.blocks((100.0, 117.0), &cells, across, 10.0, 1.0);
+                sheet.put((row * 4 + column) as i32, &canvas, (0, 0));
+            }
+        }
+        sheet.save("TinyPets");
     }
 
     /// At several scales, and beginning on part of a pixel.
@@ -1661,7 +2154,7 @@ mod tests {
                 motion.step(1.0 / 60.0);
                 let (w, h) = (motion.width.value * scale, motion.height.value * scale);
                 let at = (((440.0 * scale - w) / 2.0).floor() + part, 4.0 + part);
-                let behind = Some(Behind { view: &card, artist: Some((&cover, &[], &[])) });
+                let behind = Some(Behind { view: &card, artist: Some((&cover, &[], &[])), pet: false });
                 draw(&mut canvas, Scene { at, behind, weather: Some(&outside), in_clock: true, ..scene(&motion, &clock, &music, &level) }, Some(&mut pill));
                 let (left, top) = (at.0 as i32, at.1 as i32);
                 let (right, bottom) = ((at.0 + w).floor() as i32 - 1, (at.1 + h).floor() as i32 - 1);
@@ -1731,7 +2224,7 @@ mod tests {
         let (cover, backdrop) = (Picture::new(size, pixels).unwrap(), View { cells, across: BEHIND.0 as usize, size: 1.0 });
         let (name, heard) = (utf16("Faye Webster"), utf16("Most played today · 1 h 12 min of music"));
         let mut notice = Notice::low_battery(&Battery { name: "Maya".into(), percent: 50, kind: Kind::Headphones });
-        (notice.app, notice.message, notice.icon, notice.colour) = (utf16("Messages"), utf16("Dinner at eight? I found a place by the sea."), 0xE8BD, 0xFF30_D158);
+        (notice.message, notice.icon, notice.colour) = (utf16("Dinner at eight? I found a place by the sea."), 0xE8BD, 0xFF30_D158);
         let notice = Shown::new(notice);
 
         let (mut level, mut stage) = (half(), Stage::new(Style::Stage));
@@ -1751,7 +2244,7 @@ mod tests {
             let mut cells = vec![0; (side / 2).pow(2)];
             let sky = islet_core::weather::Weather { code: [0, 2, 63, 0][i], is_day: i != 3, ..weather };
             let now = [43_205.0, 66_000.0, 43_000.0, 80_000.0][i];
-            if i == 0 { paint_pet(&mut cells, side / 2, Pet::Dog, &sky, now, (0.0, 0.0)) } else { paint_scene(&mut cells, side / 2, &sky, now, (0.0, 0.0)) }
+            if i == 0 { paint_pet(&mut cells, side / 2, Pet::Dog, &sky, now, (0.0, 0.0), Default::default()) } else { paint_scene(&mut cells, side / 2, &sky, now, (0.0, 0.0)) }
             Picture::new(side, (0..side * side).map(|i| 0xFF00_0000 | cells[i / side / 2 * (side / 2) + i % side / 2]).collect())
         }).collect();
         let texts = [
@@ -1781,7 +2274,7 @@ mod tests {
             (view.across, view.size) = if cat { (140, 1.5) } else { (212, 1.0) };
             view.cells.resize(if cat { 140 * 26 } else { 212 * 40 }, 0);
             if cat {
-                paint_pet(&mut view.cells, 140, Pet::Cat, &weather, moved, (33.0, 28.0));
+                paint_pet(&mut view.cells, 140, Pet::Cat, &weather, moved, (33.0, 28.0), Default::default());
             } else {
                 paint_scene(&mut view.cells, 212, &weather, 64_800.0 + t, (50.0, 42.0));
             }
@@ -1789,7 +2282,7 @@ mod tests {
             let scene = Scene {
                 at, now, hot: None, in_clock: true, weather: Some(&outside), notice: Some(&notice), lyrics: Some((&lines, &stage)),
                 look,
-                behind: Some(Behind { view: &backdrop, artist: Some((&cover, &name, &heard)) }),
+                behind: Some(Behind { view: &backdrop, artist: Some((&cover, &name, &heard)), pet: false }),
                 ..scene(&motion, &clock, &music, &level)
             };
             draw(&mut canvas, scene, Some(&mut view));
@@ -1829,7 +2322,7 @@ mod tests {
                     _ => None,
                 };
                 let copied = (t >= copy).then_some(0);
-                let view = PocketView { shows, on: on.value / 100.0, pictures: &shots, texts: &texts, query: "", typing: false, hot, copied };
+                let view = PocketView { shows, on: on.value / 100.0, pictures: &shots, texts: &texts, query: "", typing: false, hot, chosen: None, copied };
                 pocket::window(&mut layer, look, Some(&music), &view);
                 save(&layer, 2, &window);
             }
@@ -1913,11 +2406,22 @@ mod tests {
             (Surface::MusicCard, glass),
             (Surface::MusicCard, Look { theme: Theme::AlbumTint, ..OPEN }),
         ];
-        for (surface, look) in looks {
-            let (w, h) = surface.size();
-            let (motion, clock, level) = (Motion::new(surface, 1.0), Clock::default(), Level::new());
+        // With a pet on the line, also with the lyrics' room above it and at both ends.
+        let pets = [(Pet::Cat, 0, 0.0), (Pet::Dog, 65, 94.0), (Pet::Cat, 3600, 48.0)];
+        let cases = looks.into_iter().map(|(surface, look)| (surface, look, None));
+        let cards = [OPEN, Look { theme: Theme::AlbumTint, ..OPEN }];
+        let cases = cases.chain(cards.into_iter().flat_map(|look| pets.map(|pet| (Surface::MusicCard, look, Some(pet)))));
+        for (surface, look, pet) in cases {
+            let (clock, level) = (Clock::default(), Level::new());
             let at = (0.4, 0.7);
             let mut music = song("Song");
+            let mut motion = Motion::new(surface, 1.0);
+            if let Some((pet, position, room)) = pet {
+                // A song of an hour has the widest times.
+                (music.pet, music.song.timeline.position, music.song.timeline.duration) = (Some(pet), position * SECOND, 3600 * SECOND);
+                motion.make_room(room, 0.0, false);
+            }
+            let (w, h) = motion.size_of(surface);
             let mut canvas = [(); 2].map(|()| Canvas::new(w + 1.0, h + 1.0, 1.1).unwrap());
             draw(&mut canvas[0], Scene { at, look, ..scene(&motion, &clock, &music, &level) }, None);
             music.bars = [0.1, 0.0, 1.0, 0.8, 0.2, 0.9, 1.0];
@@ -1925,7 +2429,10 @@ mod tests {
             draw(&mut canvas[1], Scene { at, look, ..scene(&motion, &clock, &music, &level) }, None);
             let all = (0..canvas[0].height).flat_map(|y| (0..canvas[0].width).map(move |x| (x, y)));
             for (x, y) in all {
-                assert_eq!(canvas[0].pixel(x, y), canvas[1].pixel(x, y), "{surface:?} {x},{y}");
+                // The blurred cover may round one step another way when only part of it is painted.
+                let [one, other] = [canvas[0].pixel(x, y), canvas[1].pixel(x, y)].map(u32::to_be_bytes);
+                let step = u8::from(look.theme == Theme::AlbumTint);
+                assert!(one.iter().zip(other).all(|(a, b)| a.abs_diff(b) <= step), "{surface:?} {pet:?} {x},{y}: {one:?} {other:?}");
             }
             assert!(area.x > 0.0 && area.x + area.w < w && area.y > 0.0 && area.y + area.h < h);
         }

@@ -8,5 +8,6 @@ pub mod media;
 pub mod notices;
 pub mod smooth;
 pub mod sound;
+pub mod store;
 pub mod taskbar;
 pub mod volume;

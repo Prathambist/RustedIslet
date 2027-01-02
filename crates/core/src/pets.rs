@@ -1,13 +1,68 @@
 //! Two more pictures for behind the clock, as pixel art: a cat asleep by the fire while a kitten plays, and two dogs
 //! in a meadow. The weather outside is in both. The same weather and moment always give the same picture.
 
-use crate::scene::{Page, bayer, falling, mix, noise, rand, sky};
+use crate::scene::{Page, apart, bayer, falling, mix, noise, rand, sky};
 use crate::weather::Weather;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pet {
     Cat,
     Dog,
+}
+
+/// How long the hearts fly after a pet is petted, and how long it stays awake, in seconds.
+const HEARTS: f64 = 1.5;
+const STAYS_AWAKE: f64 = 5.0;
+
+/// What the pet is up to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mood {
+    pub awake: bool,
+    /// Seconds since it was petted, while the hearts fly.
+    pub hearts: Option<f64>,
+}
+
+/// The pointer and the pet: whether it's on it, and when it last came onto it. Times are in seconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Petting {
+    on: bool,
+    since: Option<f64>,
+}
+
+impl Petting {
+    /// Says whether that petted it. Only coming onto it does, and not while hearts still fly, as the edge is easy to jitter over.
+    pub fn point(&mut self, on: bool, now: f64) -> bool {
+        let petted = on && !self.on && self.hearts(now).is_none();
+        self.on = on;
+        if petted {
+            self.since = Some(now);
+        }
+        petted
+    }
+
+    fn lasts(&self, now: f64, long: f64) -> Option<f64> {
+        self.since.map(|since| now - since).filter(|age| (0.0..long).contains(age))
+    }
+
+    pub fn hearts(&self, now: f64) -> Option<f64> {
+        self.lasts(now, HEARTS)
+    }
+
+    pub fn awake(&self, now: f64) -> bool {
+        self.lasts(now, STAYS_AWAKE).is_some()
+    }
+
+    /// Whether the picture has to go on being painted.
+    pub fn petted(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Forgets a petting that's over.
+    pub fn settle(&mut self, now: f64) {
+        if !self.awake(now) {
+            self.since = None;
+        }
+    }
 }
 
 /// Each letter is a colour in `coat`, and a dot is nothing.
@@ -23,6 +78,22 @@ const CAT: [&str; 10] = [
     "oodddoooooooowwoww..",
     ".oooooddooooocccc...",
 ];
+/// Woken: its head up and its eyes open.
+const CAT_UP: [&str; 12] = [
+    "............o.....o.",
+    "............oo...oo.",
+    "............opooopo.",
+    "............ooooooo.",
+    "...........ookoookoo",
+    "....ooooo..ookoookoo",
+    "..oodoodoooooownwooo",
+    ".ooodoodoodooowwwoo.",
+    ".oodoodoodooooccco..",
+    "ooodoodooodoooccoo..",
+    "oooooooooooooowwwo..",
+    ".oooooddooooowwoww..",
+];
+const HEART: [&str; 5] = [".qq.qq.", "qiqqqqq", ".qqqqq.", "..qqq..", "...q..."];
 const RUNS: [[&str; 10]; 4] = [
     [
         "............bb....",
@@ -162,6 +233,122 @@ const SHEEP: [&str; 5] = [
     ".k..k..",
 ];
 
+/// The tiny ones on the song's line: sitting, with the head in the first rows, and asleep.
+const TINY_CAT: [&str; 9] = [
+    "o.....o",
+    "oo...oo",
+    "ooooooo",
+    "okoooko",
+    "oowpwoo",
+    ".ddddd.",
+    ".oowoo.",
+    "oowwwoo",
+    "oww.wwo",
+];
+const TINY_PUPPY: [&str; 9] = [
+    ".ggggg.",
+    "bgggggb",
+    "bbkgkbb",
+    "bbwnwbb",
+    "b.wtw.b",
+    ".rrrrr.",
+    ".gwwwg.",
+    "ggwwwgg",
+    "gww.wwg",
+];
+const TINY_CAT_LIES: [&str; 8] = [
+    "wwww.........",
+    "..w...o...o..",
+    ".w....oo.oo..",
+    "wwww..oo.oo..",
+    "...ddooooooo.",
+    ".oooooeooeoo.",
+    "oodooowwpwwo.",
+    "dddoooooooww.",
+];
+const TINY_PUPPY_LIES: [&str; 8] = [
+    "wwww..........",
+    "..w...........",
+    ".w............",
+    "wwww...ggggg..",
+    "...ggbbgggggbb",
+    ".gggbbbkgkgbbb",
+    "ggggggbwwnwwbb",
+    "bgggggwwwwww..",
+];
+/// Their tails in the two places they sway between, as column and row left of the body.
+const TINY_TAILS: [[(usize, usize); 5]; 2] = [[(2, 8), (1, 8), (0, 7), (0, 6), (1, 5)], [(2, 8), (1, 7), (1, 6), (0, 5), (0, 4)]];
+/// How far in the sitting ones start, to leave the tail its room.
+const TINY_IN: usize = 3;
+
+/// A tiny pet as it looks: whether the head is down on the beat, and which way the tail is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pose {
+    Asleep,
+    Sits { nod: bool, tail: bool },
+}
+
+/// How a tiny pet takes the music, from the heights of the bars.
+pub fn pose(playing: bool, bars: &[f64]) -> Pose {
+    if !playing {
+        return Pose::Asleep;
+    }
+    let loud = |from: usize| bars.iter().skip(from).take(2).sum::<f64>() / 2.0;
+    Pose::Sits { nod: loud(0) > 0.55, tail: loud(2) > 0.4 }
+}
+
+/// The tiny pet in cells, as many in a row as the number says, each alpha, red, green and blue. Its feet are in the
+/// last row, and a dark rim keeps it clear of whatever is behind.
+pub fn tiny(pet: Pet, pose: Pose) -> (usize, Vec<u32>) {
+    let (rows, sits): (&[&str], _) = match (pet, pose) {
+        (Pet::Cat, Pose::Asleep) => (&TINY_CAT_LIES, None),
+        (Pet::Dog, Pose::Asleep) => (&TINY_PUPPY_LIES, None),
+        (Pet::Cat, Pose::Sits { nod, tail }) => (&TINY_CAT, Some((nod, tail))),
+        (Pet::Dog, Pose::Sits { nod, tail }) => (&TINY_PUPPY, Some((nod, tail))),
+    };
+    let wide = rows.iter().map(|r| r.len()).max().unwrap_or(0) + if sits.is_some() { TINY_IN + 1 } else { 2 };
+    // A row above for the rim.
+    let high = rows.len() + 1;
+    let mut letters = vec![b'.'; wide * high];
+    let mut put = |x: usize, y: usize, letter: u8| {
+        if letter != b'.' {
+            letters[y * wide + x] = letter;
+        }
+    };
+    if let Some((nod, tail)) = sits {
+        for (i, &(x, y)) in TINY_TAILS[usize::from(tail)].iter().enumerate() {
+            let tip = i == 4;
+            put(x + 1, y + 1, match pet {
+                Pet::Cat => if tip { b'c' } else { b'd' },
+                Pet::Dog => if tip { b'w' } else { b'g' },
+            });
+        }
+        // The head is the first five rows, drawn last, so it covers the neck as it dips.
+        for (y, row) in rows.iter().enumerate().rev() {
+            let down = usize::from(nod && y < 5);
+            row.bytes().enumerate().for_each(|(x, letter)| put(x + TINY_IN, y + 1 + down, letter));
+        }
+    } else {
+        for (y, row) in rows.iter().enumerate() {
+            row.bytes().enumerate().for_each(|(x, letter)| put(x + 1, y + 1, letter));
+        }
+    }
+    let filled = |x: usize, y: usize| x < wide && y < high && letters[y * wide + x] != b'.';
+    // The floating letter has no rim, as it would fill in.
+    let sleeps = |x: usize, y: usize| sits.is_none() && x <= 5 && y <= 4;
+    let colour = |i: usize| {
+        let (x, y) = (i % wide, i / wide);
+        match letters[i] {
+            b'.' if [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]
+                .into_iter()
+                .any(|(x, y)| filled(x, y) && !sleeps(x, y)) => 0xC021_1418,
+            b'.' => 0,
+            letter => 0xFF00_0000 | coat(letter),
+        }
+    };
+    (wide, (0..wide * high).map(colour).collect())
+}
+
 fn coat(letter: u8) -> u32 {
     match letter {
         b'o' => 0xE8924A,
@@ -178,37 +365,124 @@ fn coat(letter: u8) -> u32 {
         b't' => 0xF07C86,
         b'n' => 0x4A2A2A,
         b'e' => 0x6E3820,
+        b'q' => 0xF2506E,
+        b'i' => 0xFFC2CE,
         _ => 0x33201E,
     }
 }
 
 /// Paints `pixels`, `w` in a row, as red, green and blue. `now` is in seconds since 1970. The texts at both ends
 /// are `clear` wide, and what there is to see is between them.
-pub fn paint_pet(pixels: &mut [u32], w: usize, pet: Pet, weather: &Weather, now: f64, clear: (f64, f64)) {
+pub fn paint_pet(pixels: &mut [u32], w: usize, pet: Pet, weather: &Weather, now: f64, clear: (f64, f64), mood: Mood) {
     if w == 0 || pixels.len() < w {
         return;
     }
     let (wide, high) = (w as i32, (pixels.len() / w) as i32);
     let mut page = Page { pixels, w: wide, h: high };
-    let middle = (clear.0 + f64::from(wide) - clear.1) / 2.0;
+    let middle = middle(wide, clear);
     // The motions only need to go on, and large numbers would make them jump.
     let t = now.rem_euclid(86_400.0);
     match pet {
-        Pet::Cat => by_the_fire(&mut page, middle as i32, weather, now, t),
-        Pet::Dog => meadow(&mut page, middle as i32, weather, now, t),
+        Pet::Cat => by_the_fire(&mut page, middle, weather, now, t, mood.awake),
+        Pet::Dog => meadow(&mut page, middle, weather, now, t, mood.awake),
     }
-    // A soft shade behind the texts.
+    // A soft pool of shade behind the texts at each end, so the rest stays bright.
     for x in 0..wide {
-        let shade = |clear: f64, from: i32| if clear > 0.0 { ((clear + 14.0 - f64::from(from)) / 26.0).clamp(0.0, 1.0) } else { 0.0 };
-        let under = shade(clear.0, x).max(shade(clear.1, wide - 1 - x));
-        (0..high).for_each(|y| page.dot(x, y, 0x0A0C1C, 0.42 * under * under * (3.0 - 2.0 * under)));
+        for y in 0..high {
+            // 1 in the middle of the pool, 0 at its rim.
+            let pool = |clear: f64, from: i32, centre: f64, across: f64| {
+                if clear <= 0.0 {
+                    return 0.0;
+                }
+                let (dx, dy) = ((f64::from(from) - clear * centre) / (clear * across), (f64::from(y) / f64::from(high) - 0.55) / 0.6);
+                ((1.15 - apart(dx, dy)) / 0.95).clamp(0.0, 1.0)
+            };
+            let under = pool(clear.0, x, 0.8, 1.5).max(pool(clear.1, wide - 1 - x, 1.0, 1.7));
+            page.dot(x, y, 0x0A0C1C, 0.48 * under * under * (3.0 - 2.0 * under));
+        }
+    }
+    // Over the shade, so they stay bright.
+    if let Some(age) = mood.hearts {
+        let head = place(pet, (wide, high), weather, now, clear).1;
+        hearts(&mut page, head, age);
     }
 }
 
-fn by_the_fire(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64) {
+fn middle(wide: i32, clear: (f64, f64)) -> i32 {
+    ((clear.0 + f64::from(wide) - clear.1) / 2.0) as i32
+}
+
+/// Where the cat's rug is, and where it lies on it: its left end and the row under its feet.
+fn cat_at(high: i32, middle: i32) -> (i32, i32) {
+    (middle - 22, high - 3)
+}
+
+/// At night, and when it's wet, the dog is asleep under the tree.
+fn sleepy(weather: &Weather, now: f64) -> bool {
+    let (rain, snow) = falling(weather.code);
+    sky(weather, now).0 < 0.3 || rain + snow > 0.0
+}
+
+/// The dog's left end where it sleeps.
+fn bed(middle: i32) -> i32 {
+    middle + 6
+}
+
+/// The box the pet is in, as left, top, right and bottom in cells, and where its head is.
+fn place(pet: Pet, (wide, high): (i32, i32), weather: &Weather, now: f64, clear: (f64, f64)) -> ([i32; 4], (i32, i32)) {
+    let middle = middle(wide, clear);
+    let (x, y, w, h, head) = match pet {
+        Pet::Cat => {
+            let (x, foot) = cat_at(high, middle);
+            (x, foot - CAT_UP.len() as i32, CAT_UP[0].len(), CAT_UP.len(), 16)
+        }
+        // Lying or sitting up, the same box, or it would move from under a resting pointer.
+        Pet::Dog if sleepy(weather, now) => (bed(middle), high - 1 - SITS.len() as i32, LIES[0].len(), SITS.len(), 13),
+        Pet::Dog => {
+            let (rows, (x, y), turned) = fetching(high, middle, now.rem_euclid(86_400.0));
+            let head = rows[0].len() as i32 * 2 / 3;
+            (x, y, rows[0].len(), rows.len(), if turned { rows[0].len() as i32 - head } else { head })
+        }
+    };
+    ([x, y, x + w as i32, y + h as i32], (x + head, y))
+}
+
+/// Whether a point, in cells of a picture this large, is on the pet. The numbers are the ones it's painted with.
+pub fn on_pet(pet: Pet, (wide, high): (usize, usize), weather: &Weather, now: f64, clear: (f64, f64), (x, y): (f64, f64)) -> bool {
+    let [left, top, right, bottom] = place(pet, (wide as i32, high as i32), weather, now, clear).0;
+    // A cell more all round, as it's small.
+    (f64::from(left - 1)..f64::from(right + 1)).contains(&x) && (f64::from(top - 1)..f64::from(bottom + 1)).contains(&y)
+}
+
+/// Three small hearts that float up, one after another, and fade.
+fn hearts(page: &mut Page, (x, y): (i32, i32), age: f64) {
+    for (i, (aside, later)) in [(-2, 0.0), (5, 0.25), (-6, 0.5)].into_iter().enumerate() {
+        let way = (age - later) / (HEARTS - later);
+        if !(0.0..1.0).contains(&way) {
+            continue;
+        }
+        let shows = (way * 8.0).min(1.0) * ((1.0 - way) * 2.5).min(1.0);
+        let sway = (way * 7.0 + i as f64 * 2.0).sin().round() as i32;
+        let (left, top) = (x + aside - 3 + sway, y - 3 - (way * 11.0) as i32);
+        let filled = |dx: i32, dy: i32| {
+            (0..5).contains(&dy) && (0..7).contains(&dx) && HEART[dy as usize].as_bytes()[dx as usize] != b'.'
+        };
+        for dy in -1..6 {
+            for dx in -1..8 {
+                if filled(dx, dy) {
+                    page.dot(left + dx, top + dy, coat(HEART[dy as usize].as_bytes()[dx as usize]), shows);
+                } else if [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(a, b)| filled(dx + a, dy + b)) {
+                    page.dot(left + dx, top + dy, 0x3A1420, shows * 0.7);
+                }
+            }
+        }
+    }
+}
+
+fn by_the_fire(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64, awake: bool) {
     let (wide, high) = (page.w, page.h);
     let floor = high - 5;
-    let (hearth, cat) = (middle + 1, middle - 22);
+    let (hearth, (cat, foot)) = (middle + 1, cat_at(high, middle));
     // It never quite stands still.
     let flicker = 0.85 + 0.15 * noise(t * 5.0, 401) + 0.08 * (t * 1.7).sin();
 
@@ -225,7 +499,7 @@ fn by_the_fire(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64
             };
             // The fire's light, in a few clear steps.
             let (dx, dy) = (f64::from(x - hearth - 9) / 34.0, f64::from(y - floor + 1) / 17.0);
-            let near = (1.0 - dx.hypot(dy)).max(0.0) * flicker;
+            let near = (1.0 - apart(dx, dy)).max(0.0) * flicker;
             let step = (near * 7.0 + bayer(x, y)).floor() / 7.0;
             page.dot(x, y, mix(colour, 0xFF9A4C, step * 0.5), 1.0);
         }
@@ -246,23 +520,33 @@ fn by_the_fire(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64
         }
     }
     let breath = 0.5 - 0.5 * (t * 1.5).cos();
-    let top = floor + 2 - CAT.len() as i32;
+    let top = foot - CAT.len() as i32;
     let warm = |colour, x: i32| mix(colour, 0x3A2438, 0.28 - 0.014 * f64::from(x).min(20.0) * flicker);
-    // Its back rises and sinks as it breathes.
-    for (x, letter) in CAT[2].bytes().enumerate().take(11).filter(|l| l.1 != b'.') {
-        page.dot(cat + x as i32, top + 1, warm(coat(letter), x as i32), breath);
+    if awake {
+        sprite(page, &CAT_UP, (cat, foot - CAT_UP.len() as i32), false, warm);
+        // Its tail stands up and flicks.
+        let flick = i32::from((t * 5.0).sin() > 0.0);
+        for (x, y) in [(0, -3), (-1, -4), (-2, -5), (-2, -6), (-2, -7), (-2 + flick, -8), (-2 + flick * 2, -9)] {
+            page.dot(cat + x, foot + y, warm(coat(b'd'), 0), 1.0);
+            page.dot(cat + x + 1, foot + y, warm(coat(b'o'), 1), 1.0);
+        }
+    } else {
+        // Its back rises and sinks as it breathes.
+        for (x, letter) in CAT[2].bytes().enumerate().take(11).filter(|l| l.1 != b'.') {
+            page.dot(cat + x as i32, top + 1, warm(coat(letter), x as i32), breath);
+        }
+        sprite(page, &CAT, (cat, top), false, warm);
+        // Now and then an ear twitches, and the tip of its tail.
+        if t % 7.0 < 0.18 || (0.36..0.5).contains(&(t % 7.0)) {
+            page.dot(cat + 17, top, 0x3B2A40, 1.0);
+            page.dot(cat + 18, top + 1, coat(b'o'), 1.0);
+        }
+        if (t * 0.9).sin() > 0.55 {
+            page.dot(cat - 1, top + 8, warm(coat(b'd'), 0), 1.0);
+            page.dot(cat - 1, top + 7, warm(coat(b'd'), 0), 1.0);
+        }
+        sleeps(page, (cat + 12, top - 1), t);
     }
-    sprite(page, &CAT, (cat, top), false, warm);
-    // Now and then an ear twitches, and the tip of its tail.
-    if t % 7.0 < 0.18 || (0.36..0.5).contains(&(t % 7.0)) {
-        page.dot(cat + 17, top, 0x3B2A40, 1.0);
-        page.dot(cat + 18, top + 1, coat(b'o'), 1.0);
-    }
-    if (t * 0.9).sin() > 0.55 {
-        page.dot(cat - 1, top + 8, warm(coat(b'd'), 0), 1.0);
-        page.dot(cat - 1, top + 7, warm(coat(b'd'), 0), 1.0);
-    }
-    sleeps(page, (cat + 12, top - 1), t);
 
     // The kitten knocks its wool away, and it rolls back.
     let turn = t % 3.2 / 3.2;
@@ -306,7 +590,7 @@ fn furniture(page: &mut Page, floor: i32, t: f64) {
     // The armchair, and a plant behind it.
     let chair = page.w - 19;
     for (x, y) in (0..11).flat_map(|y| (0..11).map(move |x| (x, y))) {
-        let leaf = (x + y) % 3 != 0 && (f64::from(x) - 5.0).hypot(f64::from(y) - 5.0) < 5.4;
+        let leaf = (x + y) % 3 != 0 && apart(f64::from(x) - 5.0, f64::from(y) - 5.0) < 5.4;
         let lean = ((t * 0.8 + f64::from(y)).sin() * 0.6).round() as i32;
         page.dot(chair + 11 + x + lean, floor - 15 + y, if x > 5 { 0x3C7450 } else { 0x5C9C5C }, f64::from(leaf));
     }
@@ -440,7 +724,7 @@ fn fire(page: &mut Page, left: i32, floor: i32, t: f64) {
     }
 }
 
-fn meadow(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64) {
+fn meadow(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64, awake: bool) {
     let (wide, high) = (page.w, page.h);
     let (light, glow, across) = sky(weather, now);
     let (rain, snow) = falling(weather.code);
@@ -467,7 +751,7 @@ fn meadow(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64) {
     let orb = (f64::from(middle) - 20.0 + 24.0 * across, 5.0 + 3.0 * glow);
     for y in 0..12 {
         for x in orb.0 as i32 - 7..orb.0 as i32 + 8 {
-            let d = (f64::from(x) - orb.0).hypot(f64::from(y) - orb.1);
+            let d = apart(f64::from(x) - orb.0, f64::from(y) - orb.1);
             let colour = if day { 0xFFE680 } else { 0xF4ECCC };
             page.dot(x, y, colour, ((3.4 - d).clamp(0.0, 1.0) + (1.0 - d / 7.0).max(0.0) * 0.3).min(1.0) * (1.0 - grey));
         }
@@ -514,7 +798,7 @@ fn meadow(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64) {
     for (x, up, r) in [(-7, 9, 4.2), (7, 9, 4.2), (0, 9, 5.0), (-4, 13, 4.4), (4, 13, 4.2), (0, 16, 3.6)] {
         for dy in -5..=5 {
             for dx in -5..=5 {
-                if f64::from(dx).hypot(f64::from(dy)) < r {
+                if apart(f64::from(dx), f64::from(dy)) < r {
                     let (px, py) = (trunk + x + dx, ground + 1 - up + dy);
                     let tone = f64::from(dx + dy * 2) / 11.0 + rand(px * 31 + py, 541) * 0.5 - 0.2;
                     let leaf = match tone {
@@ -530,18 +814,22 @@ fn meadow(page: &mut Page, middle: i32, weather: &Weather, now: f64, t: f64) {
 
     // It fetches its ball. At night, and when it's wet, it's asleep under the tree instead.
     let night = |colour, _| mix(colour, 0x1A2450, (1.0 - light) * 0.42);
-    if light < 0.3 || wet {
-        let at = (trunk - 13, high - 1 - LIES.len() as i32);
-        sprite(page, &LIES, at, false, night);
+    if sleepy(weather, now) {
+        let at = (bed(middle), high - 1 - LIES.len() as i32);
         let breath = 0.5 - 0.5 * (t * 1.6).cos();
-        (at.0 + 4..at.0 + 10).for_each(|x| page.dot(x, at.1, night(coat(b'g'), 0), breath));
-        sleeps(page, (at.0 + 14, at.1 - 2), t);
+        if awake {
+            sprite(page, &SITS, (at.0 + 5, high - 1 - SITS.len() as i32), false, night);
+        } else {
+            sprite(page, &LIES, at, false, night);
+            (at.0 + 4..at.0 + 10).for_each(|x| page.dot(x, at.1, night(coat(b'g'), 0), breath));
+            sleeps(page, (at.0 + 14, at.1 - 2), t);
+        }
         // Its friend sleeps close by.
         let friend = (at.0 - 13, high - 1 - PUPPY_LIES.len() as i32);
         sprite(page, &PUPPY_LIES, friend, false, night);
         (friend.0 + 1..friend.0 + 5).for_each(|x| page.dot(x, friend.1, night(coat(b's'), 0), 1.0 - breath));
     } else {
-        fetch(page, (middle - 30, middle + 8), t);
+        fetch(page, middle, t);
     }
 
     // Blades in front of its feet, flowers, and a butterfly by day or fireflies at night.
@@ -625,7 +913,7 @@ fn farm(page: &mut Page, ground: i32, t: f64, lit: &impl Fn(u32, u32) -> u32, sn
         }
         for dy in -5..=5 {
             for dx in -5..=5 {
-                if f64::from(dx).hypot(f64::from(dy)) < r {
+                if apart(f64::from(dx), f64::from(dy)) < r {
                     let tone = dx + dy * 2 + (rand((x + dx) * 31 + dy, 581) * 4.0) as i32;
                     let leaf = if tone < -3 { if snows { lit(0x8E9CC8, 0xFFFFFF) } else { lit(0x2A5C54, 0xF0A85C) } } else { lit(0x20484C, 0xD87C40) };
                     page.dot(x + dx, ground + 1 - up + dy, leaf, 1.0);
@@ -651,32 +939,47 @@ fn farm(page: &mut Page, ground: i32, t: f64, lit: &impl Fn(u32, u32) -> u32, sn
     }
 }
 
+/// How long one throw takes, and when and how long the dog runs.
+const TURN: f64 = 7.0;
+const SETS_OFF: f64 = 0.7;
+const RUNS_FOR: f64 = 2.4;
+
+/// How far the ball or a dog is on its way across the meadow. Every other turn goes back.
+fn way(middle: i32, t: f64, s: f64) -> f64 {
+    let s = s.clamp(0.0, 1.0);
+    let eased = s * s * (3.0 - 2.0 * s);
+    let along = if (t / TURN) as i64 % 2 == 1 { 1.0 - eased } else { eased };
+    f64::from(middle - 30) + 38.0 * along
+}
+
+/// The dog's sprite now, where its top left is, and whether it looks the other way.
+fn fetching(high: i32, middle: i32, t: f64) -> (&'static [&'static str], (i32, i32), bool) {
+    let (back, part, foot) = ((t / TURN) as i64 % 2 == 1, t % TURN, high - 1);
+    let run = (part - SETS_OFF) / RUNS_FOR;
+    let x = way(middle, t, run) as i32;
+    if (0.0..1.0).contains(&run) {
+        let frame = (part * 11.0) as usize % 4;
+        let hop = i32::from(frame % 2 == 0);
+        return (&RUNS[frame], (x - 2, foot - 10 - hop), back);
+    }
+    // Before it sets off it looks the way the ball goes, and after, still that way.
+    (&SITS, (x, foot - SITS.len() as i32), back)
+}
+
 /// The ball bounces off, the dog runs after it with its friend, they sit there for a while, and then it goes back.
-fn fetch(page: &mut Page, (left, right): (i32, i32), t: f64) {
-    const TURN: f64 = 7.0;
-    let (turn, part) = ((t / TURN) as i64, t % TURN);
-    let back = turn % 2 == 1;
-    let way = |s: f64| {
-        let s = s.clamp(0.0, 1.0);
-        let eased = s * s * (3.0 - 2.0 * s);
-        let along = if back { 1.0 - eased } else { eased };
-        f64::from(left) + f64::from(right - left) * along
-    };
+fn fetch(page: &mut Page, middle: i32, t: f64) {
+    let (back, part) = ((t / TURN) as i64 % 2 == 1, t % TURN);
     let foot = page.h - 1;
     // The ball sets off first and lands just past where the dog will sit.
     let flies = (part / 1.7).clamp(0.0, 1.0);
     let bounce = (flies * 3.0 * std::f64::consts::PI).sin().abs() * (1.0 - flies) * 11.0;
-    let (ball_x, ball_y) = (way(flies) as i32 + if back { -3 } else { 15 }, foot - 2 - bounce as i32);
+    let (ball_x, ball_y) = (way(middle, t, flies) as i32 + if back { -3 } else { 15 }, foot - 2 - bounce as i32);
     for (x, y, colour) in [(0, 0, 0xFF6A5A), (1, 0, 0xE04038), (0, 1, 0xE04038), (1, 1, 0xB82C30)] {
         page.dot(ball_x + x, ball_y + y, colour, 1.0);
     }
-    const SETS_OFF: f64 = 0.7;
-    const RUNS_FOR: f64 = 2.4;
-    let run = (part - SETS_OFF) / RUNS_FOR;
-    let x = way(run) as i32;
     // The friend is smaller and a little behind, but tries harder.
     let late = (part - SETS_OFF - 0.45) / RUNS_FOR;
-    let friend = way(late) as i32 + if back { 13 } else { -9 };
+    let friend = way(middle, t, late) as i32 + if back { 13 } else { -9 };
     if (0.0..1.0).contains(&late) {
         let frame = (part * 13.0) as usize % 2;
         sprite(page, &PUPPY_RUNS[frame], (friend, foot - 7 - frame as i32), back, |c, _| c);
@@ -685,14 +988,11 @@ fn fetch(page: &mut Page, (left, right): (i32, i32), t: f64) {
         let hop = if part > 4.2 { ((part * 7.0).sin().max(0.0) * 2.0).round() as i32 } else { 0 };
         sprite(page, &PUPPY_SITS, (friend, foot - 8 - hop), back, |c, _| c);
     }
-    if (0.0..1.0).contains(&run) {
-        let frame = (part * 11.0) as usize % 4;
-        let hop = i32::from(frame % 2 == 0);
-        return sprite(page, &RUNS[frame], (x - 2, foot - 10 - hop), back, |c, _| c);
+    let (rows, at, turned) = fetching(page.h, middle, t);
+    sprite(page, rows, at, turned, |c, _| c);
+    if (0.0..1.0).contains(&((part - SETS_OFF) / RUNS_FOR)) {
+        return;
     }
-    // Before it sets off it looks the way the ball goes, and after, still that way.
-    let at = (x, foot - SITS.len() as i32);
-    sprite(page, &SITS, at, back, |c, _| c);
     let wag = ((t * 14.0).sin() * 1.5).round() as i32;
     let tail = if back { at.0 + 10 } else { at.0 + 1 };
     let out = if back { 1 } else { -1 };
@@ -747,24 +1047,89 @@ mod tests {
                 for hour in [2.0, 6.0, 12.0] {
                     let paint = |now| {
                         let mut pixels = vec![0; 122 * 22];
-                        paint_pet(&mut pixels, 122, pet, &weather, now, (28.0, 24.0));
+                        paint_pet(&mut pixels, 122, pet, &weather, now, (28.0, 24.0), Mood::default());
                         pixels
                     };
                     let now = 1.7e9 + hour * 3600.0;
                     assert_ne!(paint(now), paint(now + 0.4), "{pet:?} {code} {hour}");
                 }
                 for (w, h) in [(1, 1), (3, 2), (38, 38), (300, 60)] {
-                    paint_pet(&mut vec![0; w * h], w, pet, &weather, 1.7e9, (400.0, 50.0));
+                    paint_pet(&mut vec![0; w * h], w, pet, &weather, 1.7e9, (400.0, 50.0), Mood { awake: true, hearts: Some(0.7) });
                 }
             }
-            paint_pet(&mut [], 0, pet, &DAY, 0.0, (0.0, 0.0));
+            paint_pet(&mut [], 0, pet, &DAY, 0.0, (0.0, 0.0), Mood::default());
         }
     }
 
     #[test]
     fn every_row_of_a_sprite_is_as_long_as_the_others() {
-        for rows in RUNS.iter().map(|r| &r[..]).chain([&CAT[..], &SITS[..], &LIES[..], &KITTEN[0][..], &KITTEN[1][..], &PUPPY_RUNS[0][..], &PUPPY_RUNS[1][..], &PUPPY_SITS[..], &PUPPY_LIES[..], &SHEEP[..]]) {
+        for rows in RUNS.iter().map(|r| &r[..]).chain([&CAT[..], &CAT_UP[..], &HEART[..], &SITS[..], &LIES[..], &KITTEN[0][..], &KITTEN[1][..], &PUPPY_RUNS[0][..], &PUPPY_RUNS[1][..], &PUPPY_SITS[..], &PUPPY_LIES[..], &SHEEP[..]]) {
             assert!(rows.iter().all(|r| r.len() == rows[0].len()), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn petting_happens_once_each_time_the_pointer_comes_and_ends_by_itself() {
+        let mut petting = Petting::default();
+        assert!(!petting.point(false, 10.0));
+        assert!(petting.point(true, 10.0));
+        // Resting there, and jittering off and on, do nothing more.
+        assert!(!petting.point(true, 10.5) && !petting.point(false, 10.6) && !petting.point(true, 10.7));
+        assert_eq!(petting.hearts(11.0), Some(1.0));
+        assert_eq!((petting.hearts(11.6), petting.awake(11.6)), (None, true));
+        petting.settle(11.6);
+        assert!(petting.petted());
+        petting.settle(15.1);
+        assert!(!petting.petted() && !petting.awake(15.1));
+        // Resting there still doesn't start it again; coming back does.
+        assert!(!petting.point(true, 16.0) && !petting.point(false, 17.0) && petting.point(true, 18.0));
+    }
+
+    #[test]
+    fn the_hearts_are_gone_when_their_time_is_up() {
+        for (pet, now) in [(Pet::Cat, 70_001.0), (Pet::Dog, 43_205.0), (Pet::Dog, 80_000.0)] {
+            let paint = |hearts| {
+                let mut pixels = vec![0; 122 * 53];
+                paint_pet(&mut pixels, 122, pet, &DAY, now, (26.0, 18.0), Mood { awake: true, hearts });
+                pixels
+            };
+            assert_ne!(paint(Some(0.7)), paint(None), "{pet:?}");
+            assert_eq!(paint(Some(HEARTS)), paint(None), "{pet:?}");
+        }
+    }
+
+    /// The pet's place for the pointer is where it's painted: waking it changes nothing outside that box.
+    #[test]
+    fn the_pointer_finds_the_pet_where_it_is_painted() {
+        let (w, h, clear) = (122, 53, (26.0, 18.0));
+        for (pet, now) in [(Pet::Cat, 70_001.0), (Pet::Dog, 80_000.0)] {
+            let paint = |awake| {
+                let mut pixels = vec![0; w * h];
+                paint_pet(&mut pixels, w, pet, &DAY, now, clear, Mood { awake, hearts: None });
+                pixels
+            };
+            let (asleep, awake) = (paint(false), paint(true));
+            let changed: Vec<_> = (0..w * h).filter(|&i| asleep[i] != awake[i]).map(|i| ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5)).collect();
+            let on = changed.iter().filter(|&&at| on_pet(pet, (w, h), &DAY, now, clear, at)).count();
+            // All but the ends of the tail and the floating letters.
+            assert!(on * 4 > changed.len() * 3, "{pet:?} {on} of {}", changed.len());
+            assert!(!on_pet(pet, (w, h), &DAY, now, clear, (1.0, 1.0)));
+        }
+        // By day the dog is found wherever it has run to.
+        let at = |now: f64| (0..w).find(|&x| on_pet(Pet::Dog, (w, h), &DAY, now, clear, (x as f64, h as f64 - 5.0))).unwrap();
+        assert_ne!(at(43_200.0), at(43_205.0));
+    }
+
+    #[test]
+    fn a_tiny_pet_nods_with_the_low_notes_and_sleeps_when_paused() {
+        assert_eq!(pose(false, &[1.0; 7]), Pose::Asleep);
+        assert_eq!(pose(true, &[0.9, 0.8, 0.0, 0.0]), Pose::Sits { nod: true, tail: false });
+        assert_eq!(pose(true, &[0.1, 0.1, 0.9, 0.9]), Pose::Sits { nod: false, tail: true });
+        for pet in [Pet::Cat, Pet::Dog] {
+            let still = tiny(pet, Pose::Sits { nod: false, tail: false });
+            for moved in [Pose::Sits { nod: true, tail: false }, Pose::Sits { nod: false, tail: true }, Pose::Asleep] {
+                assert_ne!(tiny(pet, moved), still, "{pet:?} {moved:?}");
+            }
         }
     }
 
@@ -783,7 +1148,7 @@ mod tests {
         let mut sheet = vec![0u32; wide * high];
         for (i, &(pet, code, now)) in looks.iter().enumerate() {
             let mut pixels = vec![0; w * h];
-            paint_pet(&mut pixels, w, pet, &Weather { code, ..DAY }, now, (28.0, 24.0));
+            paint_pet(&mut pixels, w, pet, &Weather { code, ..DAY }, now, (28.0, 24.0), Mood::default());
             let at = i / across * (h + 2) * wide + i % across * (w + 2);
             pixels.chunks(w).enumerate().for_each(|(y, row)| sheet[at + y * wide..][..w].copy_from_slice(row));
         }

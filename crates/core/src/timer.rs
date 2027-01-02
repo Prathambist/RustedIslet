@@ -8,7 +8,7 @@ pub const LONGEST: i64 = 24 * 60 * 60 * SECOND;
 /// How long it rings.
 const RINGS: i64 = 30 * SECOND;
 /// One that ended this recently while the island was closed still rings at the next start.
-const MISSED: i64 = 60 * 60 * SECOND;
+pub(crate) const MISSED: i64 = 60 * 60 * SECOND;
 
 /// Times are in Windows' ticks.
 #[derive(Clone, Copy, Debug, PartialEq)]

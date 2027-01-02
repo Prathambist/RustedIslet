@@ -61,6 +61,8 @@ pub struct Cover {
     /// One for each of `COVERS`: its size in pixels, and the pixels.
     pub pictures: [(usize, Vec<u32>); 3],
     pub colour: u32,
+    /// Of another hue, or `colour` again.
+    pub second: u32,
     pub square: bool,
     /// Blurred and dark, `WASH` pixels wide and high, for behind the open music card.
     pub wash: Vec<u32>,
@@ -72,7 +74,7 @@ pub struct Cover {
 impl Cover {
     pub fn test(pictures: [(usize, Vec<u32>); 3], colour: u32) -> Self {
         let wash = wash(&pictures[1]);
-        Self { pictures, colour, square: true, wash, file: vec![] }
+        Self { pictures, colour, second: colour, square: true, wash, file: vec![] }
     }
 }
 
@@ -380,7 +382,7 @@ impl Watcher {
                 session.TryChangePlaybackPositionAsync(to)?
             }
             // A line is sent as the place it stands for, and the others aren't the player's.
-            Control::Line(_) | Control::Timer(_) | Control::Shelf(_) | Control::Notice | Control::Full => return Ok(()),
+            Control::Line(_) | Control::Timer(_) | Control::Shelf(_) | Control::Notice | Control::Dismiss | Control::Full => return Ok(()),
         };
         Ok(())
     }
@@ -484,11 +486,11 @@ fn cover_of((width, height, mut pictures): (u32, u32, [Square; 3]), scale: f64) 
     if cover::looks_like_icon(width, height, large, *size) {
         return None;
     }
-    let (colour, wash) = (cover::colour(large, *size), wash(&pictures[1]));
+    let ((colour, second), wash) = (cover::colours(large, *size), wash(&pictures[1]));
     for ((size, pixels), radius) in pictures.iter_mut().zip(CORNERS) {
         cover::round_corners(pixels, *size, radius * scale);
     }
-    Some(Cover { pictures, colour, square: cover::is_square(width, height), wash, file: vec![] })
+    Some(Cover { pictures, colour, second, square: cover::is_square(width, height), wash, file: vec![] })
 }
 
 /// Small, as it's drawn much larger and soft.

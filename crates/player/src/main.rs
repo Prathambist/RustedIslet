@@ -2,6 +2,7 @@
 //! when it closes. The island starts it, sends it the song, and does what its buttons ask.
 //!
 //! `rustedislet-player.exe <player|saver|now> <island's window>`: `now` is the screensaver asked for by hand.
+//! `rustedislet-player.exe year <island's window>` is the year in music, with the window 0 if there's no island.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -9,9 +10,11 @@ mod cover;
 mod motion;
 mod paint;
 mod rows;
+mod year;
 
 use islet_core::clock::{self, Clock};
 use islet_core::cover::NO_COVER;
+use islet_core::date::Date;
 use islet_core::lyrics;
 use islet_core::settings::Performance;
 use islet_core::show::Show;
@@ -42,7 +45,7 @@ const REST: Duration = Duration::from_millis(250);
 const COVER_SOON: Duration = Duration::from_millis(700);
 /// Stuck this long, or up to twice as long, as when the graphics card's driver hangs, it ends rather than cover the screen for good.
 const STUCK: Duration = Duration::from_secs(10);
-/// Goes up each time the loop comes round, which is at least 4 times a second.
+/// Goes up each time a loop comes round, which is at least once a second.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 /// The largest message taken from the island.
 const MOST: u32 = 20 << 20;
@@ -80,7 +83,7 @@ struct App {
 }
 
 fn main() {
-    if let Some(run) = arguments() {
+    if let Some(asked) = arguments() {
         std::thread::spawn(end_if_stuck);
         // SAFETY: before any window is made, and nothing is passed that has to outlive the calls.
         unsafe {
@@ -88,7 +91,10 @@ fn main() {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         // Without a working graphics card, or if the screen goes, it only closes. The island carries on.
-        let _ = show(run);
+        let _ = match asked {
+            Asked::Player(run) => show(run),
+            Asked::Year(island, today) => year::run(island, today),
+        };
     }
 }
 
@@ -104,22 +110,34 @@ fn end_if_stuck() {
     }
 }
 
+enum Asked {
+    Player(Run),
+    /// The year in music. A date stands in for today in debug builds, to try it out.
+    Year(HWND, Option<Date>),
+}
+
 struct Run {
     player: bool,
     grace: Duration,
     island: HWND,
 }
 
-fn arguments() -> Option<Run> {
+fn arguments() -> Option<Asked> {
     let mut given = std::env::args().skip(1);
+    let window = |given: Option<String>| Some(HWND(given?.parse::<isize>().ok()? as *mut _));
     let (player, grace) = match given.next()?.as_str() {
+        "year" => {
+            let island = window(given.next())?;
+            let today = given.next().filter(|_| cfg!(debug_assertions)).and_then(|d| Date::parse(&d));
+            return Some(Asked::Year(island, today));
+        }
         "player" => (true, Duration::ZERO),
         "saver" => (false, Duration::ZERO),
         "now" => (false, GRACE),
         _ => return None,
     };
-    let island = HWND(given.next()?.parse::<isize>().ok()? as *mut _);
-    Some(Run { player, grace, island })
+    let island = window(given.next())?;
+    Some(Asked::Player(Run { player, grace, island }))
 }
 
 fn show(run: Run) -> Result<()> {

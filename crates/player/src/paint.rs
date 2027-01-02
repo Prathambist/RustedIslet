@@ -28,11 +28,11 @@ const UNSUNG: f64 = 0.66;
 const PLAY: u16 = 0xE768;
 const PAUSE: u16 = 0xE769;
 /// Colour emoji, and letters free to stand between two pixels, so slow scrolling doesn't tremble.
-const LETTERS: D2D1_DRAW_TEXT_OPTIONS =
+pub const LETTERS: D2D1_DRAW_TEXT_OPTIONS =
     D2D1_DRAW_TEXT_OPTIONS(D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0 | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP.0);
 
 /// The window's side of it. Dropped with the painter.
-struct Window {
+pub struct Window {
     swap: IDXGISwapChain1,
     composition: IDCompositionDevice,
     group: IDCompositionEffectGroup,
@@ -101,7 +101,7 @@ pub struct Setup {
     pub style: Style,
 }
 
-fn rgba(argb: u32, opacity: f64) -> D2D1_COLOR_F {
+pub fn rgba(argb: u32, opacity: f64) -> D2D1_COLOR_F {
     let part = |shift: u32| (argb >> shift & 0xFF) as f32 / 255.0;
     D2D1_COLOR_F { r: part(16), g: part(8), b: part(0), a: part(24) * opacity as f32 }
 }
@@ -111,15 +111,15 @@ fn grey(level: f64) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: v, g: v, b: v, a: 1.0 }
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> D2D_RECT_F {
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> D2D_RECT_F {
     D2D_RECT_F { left: x as f32, top: y as f32, right: (x + w) as f32, bottom: (y + h) as f32 }
 }
 
-fn at(x: f64, y: f64) -> Vector2 {
+pub fn at(x: f64, y: f64) -> Vector2 {
     Vector2 { x: x as f32, y: y as f32 }
 }
 
-fn stop(position: f32, color: D2D1_COLOR_F) -> D2D1_GRADIENT_STOP {
+pub fn stop(position: f32, color: D2D1_COLOR_F) -> D2D1_GRADIENT_STOP {
     D2D1_GRADIENT_STOP { position, color }
 }
 
@@ -127,15 +127,15 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
-const PIXELS: D2D1_PIXEL_FORMAT =
+pub const PIXELS: D2D1_PIXEL_FORMAT =
     D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
 
-fn kind(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+pub fn kind(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 { pixelFormat: PIXELS, dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, ..Default::default() }
 }
 
 /// The graphics card, or the processor where there's none that will do.
-fn device() -> Result<ID3D11Device> {
+pub fn device() -> Result<ID3D11Device> {
     let make = |driver| {
         let mut device = None;
         // SAFETY: only `device` is written, and it's live.
@@ -158,7 +158,7 @@ fn device() -> Result<ID3D11Device> {
 }
 
 impl Window {
-    fn new(window: HWND, device: &IDXGIDevice, (width, height): (u32, u32)) -> Result<Self> {
+    pub fn new(window: HWND, device: &IDXGIDevice, (width, height): (u32, u32)) -> Result<Self> {
         let description = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -189,7 +189,13 @@ impl Window {
         }
     }
 
-    fn show(&mut self, opacity: f64) -> Result<()> {
+    /// The picture that's shown next, to draw on.
+    pub fn surface(&self) -> Result<IDXGISurface> {
+        // SAFETY: a live object of this thread.
+        unsafe { self.swap.GetBuffer(0) }
+    }
+
+    pub fn show(&mut self, opacity: f64) -> Result<()> {
         // SAFETY: plain calls on live objects. Waits for the screen, which paces the drawing.
         unsafe {
             if self.opacity != opacity {
@@ -269,8 +275,7 @@ impl Painter {
                 Some(window) => {
                     let mut kind = kind(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW);
                     kind.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
-                    let surface: IDXGISurface = window.swap.GetBuffer(0)?;
-                    dc.CreateBitmapFromDxgiSurface(&surface, Some(&kind))?
+                    dc.CreateBitmapFromDxgiSurface(&window.surface()?, Some(&kind))?
                 }
                 None => {
                     let size = D2D_SIZE_U { width: setup.size.0, height: setup.size.1 };
@@ -765,22 +770,26 @@ impl Painter {
     /// The picture as it is, for the tests.
     #[cfg(test)]
     pub fn pixels(&self) -> Result<Vec<u32>> {
-        let (width, height) = (self.size.0 as u32, self.size.1 as u32);
-        // SAFETY: the copy is as large as the target, and what's read stays within its rows.
-        unsafe {
-            let copy = self.dc.CreateBitmap(
-                D2D_SIZE_U { width, height },
-                None,
-                0,
-                &kind(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
-            )?;
-            copy.CopyFromBitmap(None, &self.target, None)?;
-            let map = copy.Map(D2D1_MAP_OPTIONS_READ)?;
-            let row = |y: u32| std::slice::from_raw_parts(map.bits.add((y * map.pitch) as usize).cast::<u32>(), width as usize);
-            let all = (0..height).flat_map(|y| row(y).iter().copied()).collect();
-            copy.Unmap()?;
-            Ok(all)
-        }
+        pixels(&self.dc, &self.target, self.screen())
+    }
+}
+
+/// What's in a picture this large, its top row first.
+pub fn pixels(dc: &ID2D1DeviceContext, target: &ID2D1Bitmap1, (width, height): (u32, u32)) -> Result<Vec<u32>> {
+    // SAFETY: the copy is as large as the target, and what's read stays within its rows.
+    unsafe {
+        let copy = dc.CreateBitmap(
+            D2D_SIZE_U { width, height },
+            None,
+            0,
+            &kind(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+        )?;
+        copy.CopyFromBitmap(None, target, None)?;
+        let map = copy.Map(D2D1_MAP_OPTIONS_READ)?;
+        let row = |y: u32| std::slice::from_raw_parts(map.bits.add((y * map.pitch) as usize).cast::<u32>(), width as usize);
+        let all = (0..height).flat_map(|y| row(y).iter().copied()).collect();
+        copy.Unmap()?;
+        Ok(all)
     }
 }
 
@@ -809,25 +818,25 @@ fn share(show: &Show, line: usize, ticks: i64) -> f64 {
     lyrics::sung(this, show.lines.get(line + 1).map(|l| l.at), time) / this.text.len().max(1) as f64
 }
 
-fn gradient(dc: &ID2D1DeviceContext, stops: &[D2D1_GRADIENT_STOP]) -> Result<ID2D1GradientStopCollection> {
+pub fn gradient(dc: &ID2D1DeviceContext, stops: &[D2D1_GRADIENT_STOP]) -> Result<ID2D1GradientStopCollection> {
     let target: &ID2D1RenderTarget = dc;
     // SAFETY: the stops are live for the call, which copies them.
     unsafe { target.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
 }
 
-fn utf16(text: &str) -> Vec<u16> {
+pub fn utf16(text: &str) -> Vec<u16> {
     HSTRING::from(text).to_vec()
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::cover;
     use islet_core::clock;
     use islet_core::lyrics::{Line, Word};
     use islet_core::playback::{SECOND, Timeline};
 
-    fn save(name: &str, pixels: &[u32], (width, height): (u32, u32)) {
+    pub fn save(name: &str, pixels: &[u32], (width, height): (u32, u32)) {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pictures");
         std::fs::create_dir_all(&folder).unwrap();
         let file = cover::tests::bmp(width as i32, height as i32, |x, y| pixels[(y * width as i32 + x) as usize]);

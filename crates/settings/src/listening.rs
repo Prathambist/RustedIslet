@@ -10,8 +10,9 @@ use islet_core::history::{History, Kept, cover_file, cover_name};
 use islet_core::listening::{Period, Ranked, What, last_days, totals};
 use islet_core::lyrics::Wanted;
 use islet_core::settings::Settings;
+use islet_core::year::{Year, open_on};
 use islet_shared::web::{Limits, Web};
-use islet_shared::{clipboard, local_now, tell_save};
+use islet_shared::{PLAYER, beside, clipboard, local_now, show_year, tell_save};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -67,6 +68,8 @@ enum Does {
     Close,
     Spotify(String),
     Forget(Box<Ranked>),
+    /// Opens the year in music.
+    Year,
 }
 
 /// A place that answers to the pointer or the keyboard.
@@ -256,6 +259,8 @@ struct Shown {
     hours24: bool,
     day_first: bool,
     flash: &'static str,
+    /// The year in music there is to watch now.
+    year: Option<i32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -316,6 +321,7 @@ impl Shown {
             hours24: Settings::read(&files::text()).is_some_and(|s| s.hours24),
             day_first: day_first(),
             flash,
+            year: None,
         }
     }
 
@@ -346,6 +352,9 @@ impl Shown {
 
     fn draw(&self, s: &mut Sheet) {
         self.header(s);
+        if let Some(year) = self.year {
+            banner(s, year);
+        }
         let songs = &self.period.songs;
         if let Some(song) = songs.first() {
             self.hero(s, song);
@@ -936,6 +945,28 @@ impl Shown {
     }
 }
 
+/// That the year in music can be watched, and the way to it.
+fn banner(s: &mut Sheet, year: i32) {
+    let words = line(14.0) + 2.0 + line(11.5);
+    let h = words.max(34.0) + 24.0;
+    s.card();
+    let top = s.y;
+    let tile = Area { x: 17.0, y: top + (h - 34.0) / 2.0, w: 34.0, h: 34.0 };
+    s.canvas.fill(tile, 10.0, &Fill::Plain(s.ink.soft));
+    s.canvas.icon('\u{E8D6}', 15.0, s.ink.accent_text, tile);
+    let (y, w) = (top + (h - words) / 2.0, s.width - 63.0 - 110.0);
+    s.text(&format!("Your {year} in music"), (14.0, true), s.ink.text, (63.0, y, w), Align::Left);
+    s.text("1 January to 4 December. Here until 31 December.", (11.5, false), s.ink.dim, (63.0, y + line(14.0) + 2.0, w), Align::Left);
+    s.pill("Watch", (s.width - 15.0, top + (h - 29.0) / 2.0), true, Does::Year, "");
+    // "Watch" alone doesn't say what.
+    if let Some(hit) = s.hits.last_mut() {
+        hit.name = format!("Watch your {year} in music, button");
+    }
+    s.y += h;
+    s.end_card();
+    s.y += 12.0;
+}
+
 /// Numbers side by side, each with its name under it.
 fn numbers(s: &mut Sheet, tiles: &[(String, &str)], x: f64, w: f64, size: f64, small: f64, gap: f64) {
     let each = w / tiles.len() as f64;
@@ -1150,6 +1181,8 @@ struct State {
     look: Rc<Look>,
     width: f64,
     kept: Option<Kept>,
+    /// The year in music there was enough for when the history was read.
+    year: Option<i32>,
     view: usize,
     day: Date,
     /// The date when it was last drawn.
@@ -1176,7 +1209,10 @@ fn with<T: Default>(act: impl FnOnce(&mut State) -> T) -> T {
 
 impl State {
     fn shown(&self) -> Option<Shown> {
-        Some(Shown::new(self.kept.as_ref()?, self.view, self.day, self.open, self.flash))
+        let mut shown = Shown::new(self.kept.as_ref()?, self.view, self.day, self.open, self.flash);
+        // By today's date, so it's gone on 1 January without reading again.
+        shown.year = self.year.filter(|year| open_on(shown.today) == Some(*year));
+        Some(shown)
     }
 
     /// Draws the page again. Returns how high it is now, in pixels.
@@ -1219,7 +1255,7 @@ impl State {
 }
 
 /// Written by the thread that reads the history, read by the window's.
-static READ: Mutex<Option<Kept>> = Mutex::new(None);
+static READ: Mutex<Option<(Kept, Option<i32>)>> = Mutex::new(None);
 static READING: AtomicBool = AtomicBool::new(false);
 static FINDING: AtomicBool = AtomicBool::new(false);
 /// Whether the page is on screen, as covers are only looked for then.
@@ -1250,6 +1286,7 @@ pub fn put(owner: HWND, page: HWND, id: usize, look: Rc<Look>, (x, y, width): (i
             look: look.clone(),
             width: units,
             kept: None,
+            year: None,
             view: DAY,
             day: today,
             today,
@@ -1335,7 +1372,7 @@ fn read(save: bool) {
         let kept = History::open().and_then(|h| h.read());
         // If it can't be read now, what's shown stays.
         if let Ok(kept) = kept {
-            *READ.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept);
+            hand_over(kept);
         }
         READING.store(false, Ordering::Relaxed);
         post(owner, WM_READ);
@@ -1343,6 +1380,13 @@ fn read(save: bool) {
     if thread::Builder::new().spawn(work).is_err() {
         READING.store(false, Ordering::Relaxed);
     }
+}
+
+/// Leaves it for the window's thread, having worked out here whether there's a year in music to watch.
+fn hand_over(kept: Kept) {
+    let watch = || beside(PLAYER).is_some_and(|player| player.is_file());
+    let year = open_on(local_now().date).filter(|year| watch() && Year::new(&kept, *year).is_some());
+    *READ.lock().unwrap_or_else(PoisonError::into_inner) = Some((kept, year));
 }
 
 fn post(window: isize, message: u32) {
@@ -1356,8 +1400,8 @@ pub fn news() {
     let on_page = OPEN.load(Ordering::Relaxed);
     let first = with(|s| {
         let first = s.kept.is_none();
-        if let Some(kept) = kept {
-            s.kept = Some(kept);
+        if let Some((kept, year)) = kept {
+            (s.kept, s.year) = (Some(kept), year);
         } else if first {
             s.kept = Some(Kept::default());
         }
@@ -1394,7 +1438,7 @@ fn find_covers() {
     let work = move || {
         while OPEN.load(Ordering::Relaxed) && look_for_some(days) {
             if let Ok(kept) = History::open().and_then(|h| h.read()) {
-                *READ.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept);
+                hand_over(kept);
                 post(owner, WM_READ);
             }
         }
@@ -1497,6 +1541,7 @@ fn act(does: Does) {
         Does::Close => close(),
         Does::Spotify(query) => spotify(&query),
         Does::Forget(song) => forget(&song),
+        Does::Year => show_year(),
     }
 }
 
@@ -1808,7 +1853,8 @@ mod tests {
         assert_eq!([1.0, 0.996, 0.994, 0.624, 0.009, 0.0].map(percent), ["100%", "100%", "99%", "62%", "<1%", "<1%"]);
     }
 
-    /// Draws the picture to share from real history, to look at: set `RUSTEDISLET_DATA` and `RECAP`.
+    /// Draws the picture to share, and the page with the year in music's banner, from a history, to look
+    /// at: set `RUSTEDISLET_DATA` and `RECAP`.
     #[test]
     #[ignore = "needs a listening history"]
     fn a_picture_to_look_at() {
@@ -1820,6 +1866,21 @@ mod tests {
             let shown = Shown::new(&kept, view, local_now().date.plus(-2), [false; 3], "");
             let folder = PathBuf::from(std::env::var_os("RECAP").unwrap());
             assert!(recap(&shown, &look, &mut Pictures::new()).unwrap().save(&folder.join(format!("recap {name}.png"))));
+        }
+        let folder = PathBuf::from(std::env::var_os("RECAP").unwrap());
+        let year = local_now().date.ymd().0 - 1;
+        let start = Instant::now();
+        let enough = Year::new(&kept, year).is_some();
+        println!("{year}: enough {enough}, worked out in {:?}", start.elapsed());
+        for palette in ["Graphite", "Sky"] {
+            // SAFETY: as above.
+            let look = Look::new(unsafe { GetDesktopWindow() }, &crate::palette::find(palette, 0));
+            let mut shown = Shown::new(&kept, ALL_TIME, local_now().date, [false; 3], "");
+            shown.year = Some(year);
+            let mut pictures = Pictures::new();
+            let page = made(&look, 640.0, &mut pictures, argb_of(look.colours.back), |s| shown.draw(s)).unwrap();
+            assert!(page.hits.iter().any(|h| matches!(h.does, Does::Year) && h.name.starts_with("Watch your")));
+            assert!(page.canvas.save(&folder.join(format!("page {palette}.png"))));
         }
     }
 

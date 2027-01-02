@@ -26,15 +26,18 @@ irm https://raw.githubusercontent.com/Prathambist/RustedIslet/main/uninstall.ps1
 
 - **Music:** the song, its cover, controls, moving bars and synced lyrics.
 - **Clock:** a tiny clock, a clock with the date or the weather, or a circle.
+- **Song changes:** another song shows its cover and name for a moment.
 - **Volume and brightness:** in the island instead of Windows' own pop-up. While Smooth runs, it shows them instead.
 - **Notifications:** they come out of the island with the app's own icon, and wait during Do Not Disturb.
-- **Timer:** set it from the open card.
+- **Timer:** set it from the open card, or press Focus for 25 minutes of work and 5 of break, four times.
 - **Wireless devices:** connecting, disconnecting and low batteries.
 - **Place:** hold the island for a second until the screen dims, then drag it along the top, the bottom or into the taskbar. Or right-click it and choose Place. If [Smooth](https://github.com/fursonek/smooth) is your taskbar, the island sits among its pills and comes and goes with them. Where the taskbar has the room, the song has its buttons there instead of its name: back, play or pause, and next.
 - **Weather:** on the clock, with a small moving picture of it: a coast, a cat by the fire or dogs in a meadow.
+- **The pet:** rest the pointer on it and it wakes, with little hearts. While music plays, a tiny one sits on the song's line and nods to it.
+- **Rain warning:** "Rain in about 20 minutes" comes out of the island before it starts, once for each spell.
 - **The open clock:** the artist you played most today behind it, or the weather.
 - **Listening stats:** what you played, by day, week, month or for all time, with Islet's history brought over.
-- **Clipboard history:** the texts you copied, to search and pin.
+- **Clipboard history:** the texts you copied, to search and pin. Alt+V opens them from any app, and Alt+S your screenshots; Enter pastes the chosen one.
 - **File shelf:** drop files on the island and drag them off later. New screenshots land there too.
 - **Just copied:** copy a text or take a screenshot, and a small button pops up beside the island for two minutes. Click it for a small window with two tabs: your screenshots, to open or drag into a chat, and your copied texts, to search and copy again. Each tab has a button to clear it; pinned texts and the screenshot files stay.
 - **Themes:** Midnight, Graphite, Album tint, Translucent and Glass.
@@ -94,4 +97,4 @@ GitHub then tests, builds, signs and publishes it (`.github/workflows/release.ym
 
 ## Licence
 
-[MIT](LICENSE). The album cover in `docs/preview.gif` belongs to its owners and isn't covered by it. The Discord, WhatsApp and Messenger logos are trademarks of Discord Inc. and Meta Platforms, Inc., and only show which app a message came from.
+[MIT](LICENSE). The licences of the code built into the programs are in [LICENSES.txt](LICENSES.txt). The album cover in `docs/preview.gif` belongs to its owners and isn't covered by it. The Discord, WhatsApp and Messenger logos are trademarks of Discord Inc. and Meta Platforms, Inc., and only show which app a message came from.

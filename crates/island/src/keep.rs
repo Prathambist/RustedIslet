@@ -12,6 +12,7 @@ use islet_core::history::{History, Today, cover_file, cover_name};
 use islet_core::listening::{Listener, Track, Unsaved, counts};
 use islet_core::lyrics::clean;
 use islet_core::playback::SECOND;
+use islet_core::year::{Year, open_on};
 use islet_shared::local_now;
 use std::io;
 use std::path::Path;
@@ -47,13 +48,18 @@ pub struct Keeper {
     pub artist: Option<(String, Picture, View)>,
     /// The day whose evening was told of, or needn't be.
     told: Option<Date>,
+    /// The day it was last asked whether there's enough for a year in music, the year there is, and
+    /// its notice until it can be shown.
+    year_asked: Option<Date>,
+    pub year: Option<i32>,
+    year_notice: Option<Notice>,
 }
 
 impl Keeper {
     /// The day's artist behind the open clock, if there's one to show. `heard` is what goes under the name.
     pub fn behind<'a>(&'a self, name: &'a [u16], heard: &'a [u16]) -> Option<Behind<'a>> {
         let (_, cover, view) = self.artist.as_ref().filter(|_| !name.is_empty())?;
-        Some(Behind { view, artist: Some((cover, name, heard)) })
+        Some(Behind { view, artist: Some((cover, name, heard)), pet: false })
     }
 }
 
@@ -132,6 +138,8 @@ impl App {
     pub fn history_wanted(&mut self, changed: bool) {
         if changed {
             self.keeper.listener.tell_again();
+            // What was taken out may have been the year.
+            self.keeper.year_asked = None;
         }
         self.save_listening();
     }
@@ -150,6 +158,7 @@ impl App {
         self.keeper.today = today;
         self.read_artist();
         self.tell_evening();
+        self.tell_year();
         let Some(song) = self.keeper.listener.settled().filter(|s| bare.iter().any(|b| b == s)) else { return };
         let Some(playing) = &self.playing else { return };
         // One that was looked up isn't the player's. The Settings window looks for those.
@@ -234,13 +243,47 @@ impl App {
             return;
         }
         self.keeper.told = Some(now.date);
-        let (hears, scale) = (self.hears.clone(), self.canvas.scale);
+        let scale = self.canvas.scale;
         // If no thread can be made, there's no summary today.
-        let _ = Builder::new().name("evening".into()).spawn(move || {
+        self.work_out("evening", move || evening(now.date, scale).ok().flatten().map(Heard::Notice));
+    }
+
+    /// While the year in music can be seen, asks once a day whether there's enough for one, and shows
+    /// its notice the first time. Not over a game: then it comes after.
+    pub fn tell_year(&mut self) {
+        let today = local_now().date;
+        let Some(year) = open_on(today) else { return };
+        if !self.keeps || !self.has_player || self.hidden_for_app {
+            return;
+        }
+        if let Some(notice) = self.keeper.year_notice.take() {
+            self.add_notice(notice);
+        }
+        if self.keeper.year_asked == Some(today) {
+            return;
+        }
+        self.keeper.year_asked = Some(today);
+        let scale = self.canvas.scale;
+        // If no thread can be made, it's asked again tomorrow.
+        self.work_out("year", move || year_in_music(year, scale).ok().map(|(year, notice)| Heard::Year(year, notice)));
+    }
+
+    pub fn hear_year(&mut self, year: Option<i32>, notice: Option<Notice>) {
+        self.keeper.year = year;
+        if notice.is_some() {
+            self.keeper.year_notice = notice;
+            self.tell_year();
+        }
+    }
+
+    /// On a thread that then ends, as it reads the files and maybe a cover.
+    fn work_out(&self, name: &str, work: impl FnOnce() -> Option<Heard> + Send + 'static) {
+        let hears = self.hears.clone();
+        let _ = Builder::new().name(name.into()).spawn(move || {
             // SAFETY: once, first thing on this thread, for reading the cover. Undone below, when nothing is left of it.
             let ready = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            if let Ok(Some(notice)) = evening(now.date, scale) {
-                let _ = hears.send(Heard::Notice(notice));
+            if let Some(heard) = work() {
+                let _ = hears.send(heard);
                 post(WM_NEWS, 0, 0);
             }
             if ready.is_ok() {
@@ -282,24 +325,79 @@ fn evening(today: Date, scale: f64) -> io::Result<Option<Notice>> {
     let (song, artist) = (period.songs.first(), period.artists.first());
     let detail = [artist.map(|a| format!("Mostly {}", a.name)), song.map(|s| format!("top song: {}", s.name))];
     let detail = detail.into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let picture = song.and_then(|s| s.cover.as_deref()).and_then(|cover| {
-        let file = std::fs::read(cover_file(cover)?).ok()?;
-        // SAFETY: Windows copies the bytes.
-        let stream = unsafe { SHCreateMemStream(Some(&file)) }?;
-        let [mut picture] = shrink_stream(&stream, [BADGE.0], scale).ok()??.2;
-        round_corners(&mut picture.1, picture.0, BADGE.1 * scale);
-        Some(picture)
-    });
+    let picture = badge(song.and_then(|s| s.cover.as_deref()), scale);
     Ok(Some(Notice {
-        app: line(if week { "Your week in music" } else { "Your day in music" }),
         title: line(&format!("{} of music {}", duration(period.seconds), if week { "this week" } else { "today" })),
         message: line(if detail.is_empty() { "Thanks for the company" } else { &detail }),
+        face: None,
         picture,
         icon: 0xE8D6,
         colour: 0xFF1D_B954,
         opens: Opens::Settings("Listening"),
         file: None,
     }))
+}
+
+/// A cover for a notice.
+fn badge(cover: Option<&str>, scale: f64) -> Option<Square> {
+    let file = std::fs::read(cover_file(cover?)?).ok()?;
+    // SAFETY: Windows copies the bytes.
+    let stream = unsafe { SHCreateMemStream(Some(&file)) }?;
+    let [mut picture] = shrink_stream(&stream, [BADGE.0], scale).ok()??.2;
+    round_corners(&mut picture.1, picture.0, BADGE.1 * scale);
+    Some(picture)
+}
+
+/// The year, if there's enough of it to tell, and its notice if Islet or an earlier run of the island
+/// didn't show one.
+fn year_in_music(year: i32, scale: f64) -> io::Result<(Option<i32>, Option<Notice>)> {
+    let told = {
+        let history = History::open()?;
+        let kept = history.read()?;
+        let Some(told) = Year::new(&kept, year) else { return Ok((None, None)) };
+        if kept.known.0.get("WrappedShownYear").and_then(|y| y.as_i64()) == Some(year.into()) {
+            return Ok((Some(year), None));
+        }
+        history.change(|known| _ = known.0.insert("WrappedShownYear".into(), year.into()))?;
+        told
+    };
+    let artist = told.all.artists.first();
+    let minutes = grouped((told.all.seconds / 60.0) as u64);
+    let mostly = artist.map_or_else(|| " of music".into(), |a| format!(", mostly {}", a.name));
+    let notice = Notice {
+        title: line(&format!("Your {year} in music is here")),
+        message: line(&format!("{minutes} minutes{mostly}")),
+        face: None,
+        picture: badge(artist.and_then(|a| a.cover.as_deref()), scale),
+        icon: 0xE8D6,
+        colour: 0xFF1D_B954,
+        opens: Opens::Year,
+        file: None,
+    };
+    Ok((Some(year), Some(notice)))
+}
+
+/// "48,214"
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minutes_are_grouped_in_threes() {
+        assert_eq!([0, 60, 999, 1000, 48_214, 1_234_567].map(grouped), ["0", "60", "999", "1,000", "48,214", "1,234,567"]);
+    }
 }
 
 

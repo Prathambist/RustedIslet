@@ -87,6 +87,13 @@ impl Shows {
         (high - (BOTTOM - self.top())).max(0.0)
     }
 
+    /// The scroll nearest to this one with all of that row or picture in sight.
+    pub fn scrolled_to(self, i: usize) -> f64 {
+        let part = if self.tab == Tab::Screens { Part::Picture(i) } else { Part::Text(i) };
+        let (_, top, _, h) = Shows { scroll: 0.0, ..self }.area(part);
+        self.scroll.max(top + h - BOTTOM).min(top - self.top()).clamp(0.0, self.farthest())
+    }
+
     pub fn under(self, x: f64, y: f64) -> Option<Part> {
         let on = |&part: &Part| {
             let (left, top, w, h) = self.area(part);
@@ -99,6 +106,21 @@ impl Shows {
         let mut all = (0..self.count).map(if self.tab == Tab::Screens { Part::Picture } else { Part::Text });
         fixed.or_else(|| all.find(on).filter(|_| scrolls))
     }
+}
+
+/// Where an arrow key takes the choice among `count`: `by` is 1 to the next one, or a whole row's worth.
+/// It stops at the ends, and with none chosen the first one is.
+pub fn chosen_after(chosen: Option<usize>, by: isize, count: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let Some(at) = chosen.map(|at| at.min(last)) else { return Some(0) };
+    let (to, row) = (at.checked_add_signed(by), by.unsigned_abs().max(1));
+    Some(match to {
+        None => at,
+        Some(to) if to <= last => to,
+        // The last row is shorter: down still gets there.
+        Some(_) if last / row > at / row => last,
+        Some(_) => at,
+    })
 }
 
 /// Where the button's middle goes: right of the island if there's room, or else left. `None` if neither.
@@ -168,6 +190,29 @@ mod tests {
         let part_way = shows(Tab::Clips, 40, 14.0);
         assert_eq!(part_way.under(50.0, TEXTS_TOP - 1.0), None);
         assert_eq!(part_way.under(50.0, TEXTS_TOP + 1.0), Some(Part::Text(0)));
+    }
+
+    #[test]
+    fn arrows_move_the_choice_and_stop_at_the_ends() {
+        let after = |at, by| chosen_after(at, by, 5);
+        assert_eq!((chosen_after(None, 1, 0), chosen_after(Some(3), 1, 0)), (None, None));
+        assert_eq!((after(None, 1), after(None, -1), after(None, 2)), (Some(0), Some(0), Some(0)));
+        assert_eq!((after(Some(0), -1), after(Some(0), 1), after(Some(4), 1)), (Some(0), Some(1), Some(4)));
+        // Two across: a row up or down, and from beside the last row's only one down to it.
+        assert_eq!((after(Some(1), -2), after(Some(3), -2), after(Some(1), 2)), (Some(1), Some(1), Some(3)));
+        assert_eq!((after(Some(3), 2), after(Some(4), 2), after(Some(2), 2)), (Some(4), Some(4), Some(4)));
+    }
+
+    #[test]
+    fn the_chosen_one_is_scrolled_into_sight() {
+        let clips = shows(Tab::Clips, 40, 0.0);
+        assert_eq!((clips.scrolled_to(0), clips.scrolled_to(4), clips.scrolled_to(5)), (0.0, 0.0, TEXT));
+        let down = shows(Tab::Clips, 40, 10.0 * TEXT);
+        assert_eq!((down.scrolled_to(12), down.scrolled_to(3)), (10.0 * TEXT, 3.0 * TEXT));
+        assert_eq!(down.scrolled_to(39), down.farthest());
+        let screens = shows(Tab::Screens, 9, 0.0);
+        assert_eq!((screens.scrolled_to(3), screens.scrolled_to(4)), (0.0, PICTURE.1 + GAP));
+        assert_eq!(screens.scrolled_to(8), screens.farthest());
     }
 
     #[test]

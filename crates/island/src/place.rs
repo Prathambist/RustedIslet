@@ -1,22 +1,23 @@
 //! Puts the island where it belongs: on its edge, in the taskbar, or under the pointer that carries it.
 
 use crate::backdrop::Slot;
-use crate::draw::surfaces::{BEHIND, DOCKED_RADIUS, Look, Outside, View};
+use crate::draw::surfaces::{self, BEHIND, DOCKED_RADIUS, Look, Outside, View};
 use crate::shelf::STAYS;
+use crate::watch::notices::Notice;
 use crate::watch::taskbar::is_light;
 use crate::{App, MARGIN, net, ticks_now};
 use islet_core::dock::{self, Edge};
 use islet_core::files;
-use islet_core::motion::corner_radius;
-use islet_core::pets::paint_pet;
+use islet_core::motion::{Motion, corner_radius};
+use islet_core::pets::{Mood, Pet, Petting, on_pet, paint_pet};
 use islet_core::playback::SECOND;
 use islet_core::scene::{falling, paint_scene};
 use islet_core::settings::{Change, Performance};
 use islet_core::smooth::{Seen, trip};
 use islet_core::state::Surface;
 use islet_core::timer::Timer;
-use islet_core::weather::{Weather, weather_path};
-use std::time::{Duration, Instant};
+use islet_core::weather::{Quarter, Weather, weather_path};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -76,6 +77,17 @@ impl App {
                 self.docked_at = None;
                 shape // full, so it's just above it
             }
+        }
+    }
+
+    /// For another song's name: the wide pill, where it fits as the look is now. Nothing comes out of the
+    /// taskbar for it.
+    pub fn dock_peek(&mut self, usual: Surface) -> Surface {
+        match self.dock(Surface::Music) {
+            _ if self.settings.edge != Edge::Taskbar => Surface::Music,
+            // In there the wide pill has buttons. This one is as large, with the name.
+            Surface::MusicControls if self.docked.is_some() => Surface::Music,
+            _ => self.dock(usual),
         }
     }
 
@@ -546,7 +558,7 @@ impl App {
         self.weather_at = self.settings.town.as_ref().map(|_| Instant::now());
     }
 
-    pub fn hear_weather(&mut self, weather: Option<Weather>) {
+    pub fn hear_weather(&mut self, weather: Option<Weather>, ahead: &[Quarter]) {
         let Some(weather) = weather else {
             self.weather_at = Some(Instant::now() + WEATHER_AGAIN);
             return;
@@ -558,11 +570,42 @@ impl App {
         self.outside = Some(Outside { icon: weather.icon(), temperature, words: utf16(words) });
         self.weather = Some(weather);
         self.dirty = true;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64);
+        // While notices wait it isn't used up, so the next answer can still tell of it.
+        if let Some(coming) = self.rain.heard(ahead, weather.code, now)
+            && self.settings.rain_warning
+            && !self.notices_wait()
+        {
+            self.rain.warned(now);
+            let town = self.settings.town.as_ref().map_or("", |t| &t.name);
+            self.add_notice(Notice::rain(&coming.title(), town));
+        }
     }
 
     /// The look while nothing plays, and whether its clock has the weather.
     pub fn resting(&self) -> (Surface, bool) {
         dock::resting(self.settings.edge, self.settings.idle, self.settings.clock_weather)
+    }
+
+    /// Whether the pet is up. Anything else that should wake it goes here.
+    pub fn pet_awake(&self) -> bool {
+        self.petting.awake(unix_now()) || self.on_break()
+    }
+
+    /// The pointer is at this place on the open card, and on nothing that can be pressed, or `None`.
+    pub fn point_at_pet(&mut self, at: Option<(f64, f64)>) {
+        let still = self.motion.shape == Surface::ClockCard && !self.motion.moving();
+        let on = match (at.filter(|_| still), self.settings.pet, &self.card_view, self.weather) {
+            (Some((x, y)), Some(pet), Some(view), Some(weather)) => {
+                let y = y - surfaces::lift(&self.motion, view, self.motion.height.value);
+                let cells = (view.across, view.cells.len() / view.across);
+                let clear = pet_clear(1.0, view.size);
+                on_pet(pet, cells, &weather, self.painted_at, clear, (x / view.size, y / view.size))
+            }
+            _ => false,
+        };
+        // Without Windows' animations there's nothing to show for it.
+        self.dirty |= self.petting.point(on && Self::animates(), unix_now());
     }
 
     /// Paints the view of the weather if the clock shows it, and says when it's due again.
@@ -577,29 +620,34 @@ impl App {
             (self.view, self.card_view) = (None, None);
             return;
         };
-        // Windows counts from 1601.
-        const SINCE_1601: f64 = 11_644_473_600.0;
-        let now = ticks_now() as f64 / SECOND as f64 - SINCE_1601;
+        let now = unix_now();
         let open = behind * card > 0.003;
+        // A petted one is painted until it's asleep again, even where the picture otherwise stands still.
+        let petted = self.petting.petted();
+        let mood = Mood { awake: self.pet_awake(), hearts: self.petting.hearts(now) };
         if !open || self.shows_artist() || self.settings.performance == Performance::Low {
             self.card_view = None;
-        } else if moves || self.card_view.is_none() || pet.is_some() && self.motion.moving() {
-            // Larger cells than the pill's, or it would be too fine to see.
+            self.petting = Petting::default();
+        } else if moves || self.card_view.is_none() || pet.is_some() && (self.motion.moving() || petted) {
+            self.petting.settle(now);
+            self.painted_at = now;
             let scale = self.canvas.scale;
-            let size = (if pet.is_some() { PET_CELL } else { CARD_CELL } * scale).round() / scale;
-            // The animals stand at the bottom, wherever that is now. It swells a little as it opens.
-            let (wide, high) = if pet.is_some() { (Surface::ClockCard.size().0 + 12.0, self.motion.size_of(Surface::ClockCard).1 + 6.0) } else { BEHIND };
-            let (across, down) = ((wide / size).ceil() as usize, (high / size).ceil() as usize);
-            let view = self.card_view.get_or_insert_with(|| View { cells: vec![], across, size });
-            (view.across, view.size) = (across, size);
-            view.cells.resize(across * down, 0);
+            let pill_scale = if self.among { self.pill_scale() } else { scale };
+            let view = self.card_view.get_or_insert_with(|| View { cells: vec![], across: 0, size: 1.0 });
             match pet {
-                Some(pet) => paint_pet(&mut view.cells, across, pet, &weather, now, (90.0 / size, 60.0 / size)),
-                None => paint_scene(&mut view.cells, across, &weather, now, (200.0 / size, 90.0 / size)),
+                Some(pet) => paint_card_pet(view, pet, &weather, now, &self.motion, (scale, pill_scale), mood),
+                None => {
+                    // Larger cells than the pill's, or it would be too fine to see.
+                    let size = (CARD_CELL * scale).round() / scale;
+                    let (across, down) = ((BEHIND.0 / size).ceil() as usize, (BEHIND.1 / size).ceil() as usize);
+                    (view.across, view.size) = (across, size);
+                    view.cells.resize(across * down, 0);
+                    paint_scene(&mut view.cells, across, &weather, now, (200.0 / size, 90.0 / size));
+                }
             }
         }
         let pill = moves && shows && self.resting().1;
-        if self.card_view.is_some() && moves || pill {
+        if self.card_view.is_some() && (moves || self.petting.petted()) || pill {
             // Rain and snow need it, but clouds, stars and waves are too slow to.
             let pace = if pet.is_none() && falling(weather.code) == (0.0, 0.0) { 166 } else { 50 };
             self.view_at = Self::animates().then(|| Instant::now() + Duration::from_millis(pace));
@@ -610,7 +658,7 @@ impl App {
         }
         // Each cell is a whole number of pixels, or some would be wider than others.
         let scale = if self.among { self.pill_scale() } else { self.canvas.scale };
-        let size = (if pet.is_some() { PET_PILL_CELL } else { 1.0 } * scale).round().max(1.0) / scale;
+        let size = cell(if pet.is_some() { PET_PILL_CELL } else { 1.0 }, scale);
         let (w, h) = Surface::Clock.size();
         let more = usize::from(pet.is_none());
         let (across, down) = ((w / size).ceil() as usize + more, (h / size).ceil() as usize + more);
@@ -618,10 +666,40 @@ impl App {
         (view.across, view.size) = (across, size);
         view.cells.resize(across * down, 0);
         match pet {
-            Some(pet) => paint_pet(&mut view.cells, across, pet, &weather, now, (50.0 / size, 42.0 / size)),
+            Some(pet) => paint_pet(&mut view.cells, across, pet, &weather, now, pet_clear(0.0, size), mood),
             None => paint_scene(&mut view.cells, across, &weather, now, (50.0 / size, 42.0 / size)),
         }
     }
+}
+
+/// The time in seconds since 1970. Windows counts from 1601.
+fn unix_now() -> f64 {
+    const SINCE_1601: f64 = 11_644_473_600.0;
+    ticks_now() as f64 / SECOND as f64 - SINCE_1601
+}
+
+/// What's kept clear for the texts at both ends of a pet's picture, in cells, from the pill (0) to the card (1).
+fn pet_clear(open: f64, size: f64) -> (f64, f64) {
+    ((50.0 + 40.0 * open) / size, (42.0 + 18.0 * open) / size)
+}
+
+/// Each cell is a whole number of pixels, or some would be wider than others.
+fn cell(units: f64, scale: f64) -> f64 {
+    (units * scale).round().max(1.0) / scale
+}
+
+/// A pet's room on the way from the pill (`pill_scale`) to the card: one picture that opens up, painted for the
+/// shape as it is now. Its cells and what's kept clear for the texts grow from the pill's into the card's.
+pub fn paint_card_pet(view: &mut View, pet: Pet, weather: &Weather, now: f64, motion: &Motion, (scale, pill_scale): (f64, f64), mood: Mood) {
+    let open = motion.behind_card();
+    let between = |pill: f64, card: f64| pill + (card - pill) * open;
+    let size = between(cell(PET_PILL_CELL, pill_scale), cell(PET_CELL, scale));
+    // On the card it swells a little past the shape.
+    let (wide, high) = (motion.width.value + between(0.0, 12.0), motion.height.value + between(0.0, 6.0));
+    let (across, down) = ((wide / size).ceil() as usize, (high / size).ceil() as usize);
+    (view.across, view.size) = (across, size);
+    view.cells.resize(across * down, 0);
+    paint_pet(&mut view.cells, across, pet, weather, now, pet_clear(open, size), mood);
 }
 
 /// Brings a window in front of everything, where it is, and leaves the taskbar where that is.

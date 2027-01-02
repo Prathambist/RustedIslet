@@ -72,6 +72,15 @@ pub const LISTENING: &str = "Listening";
 /// The one the island opens for what was copied.
 pub const CLIPBOARD: &str = "Clipboard";
 
+/// The page that says so when Windows has them switched off.
+pub const NOTICES: &str = "Notifications";
+/// Above its groups, and only then.
+pub static NOTICES_OFF: Row = Row {
+    name: "Notifications are off in Windows",
+    about: "Nothing can show on the island until you turn them on.",
+    kind: Kind::Open("Turn on", Place::Page("ms-settings:notifications")),
+};
+
 pub const PAGES: &[Page] = &[
     Page {
         name: "Island",
@@ -181,6 +190,7 @@ pub const PAGES: &[Page] = &[
                         "RealAudioVisualizer",
                         true,
                     ),
+                    switch("Show the next song's name", "When another song comes on, for a moment.", "ShowNextSong", true),
                 ],
             },
         ],
@@ -240,6 +250,17 @@ pub const PAGES: &[Page] = &[
                             ("30 days", Is::Whole(720)),
                         ],
                     ),
+                    choice(
+                        "Open with the keyboard",
+                        "V opens your copied texts and S your screenshots, from any app. Enter pastes the chosen one.",
+                        "ShelfShortcut",
+                        0,
+                        &[
+                            ("Alt + V and Alt + S", Is::Word(&["Alt"])),
+                            ("Win + Alt + V and Win + Alt + S", Is::Word(&["WinAlt"])),
+                            ("Off", Is::Word(&["Off"])),
+                        ],
+                    ),
                     Row { name: "Clear the history", about: "Deletes every entry.", kind: Kind::ClearClips },
                 ],
             },
@@ -273,7 +294,7 @@ pub const PAGES: &[Page] = &[
         }],
     },
     Page {
-        name: "Notifications",
+        name: NOTICES,
         icon: '\u{EA8F}',
         about: "Messages that come out of the island, which apps they come from, and quiet times.",
         groups: &[
@@ -353,11 +374,14 @@ pub const PAGES: &[Page] = &[
         groups: &[
             Group {
                 name: "Your town",
-                rows: &[Row {
-                    name: "",
-                    about: "Open-Meteo gets the name you type here, and then the town's place, to about a kilometre.",
-                    kind: Kind::Town,
-                }],
+                rows: &[
+                    Row {
+                        name: "",
+                        about: "Open-Meteo gets the name you type here, and then the town's place, to about a kilometre.",
+                        kind: Kind::Town,
+                    },
+                    switch("Warn me before it rains", "Also before snow, once it's under an hour away.", "RainWarning", true),
+                ],
             },
             Group {
                 name: "How it looks",

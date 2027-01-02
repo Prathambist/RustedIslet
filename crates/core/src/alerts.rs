@@ -36,6 +36,17 @@ pub fn app_of(name: &str, texts: &mut Vec<String>) -> (App, bool) {
     (App::Other, from_browser)
 }
 
+/// Whether a notification comes from the program in front, so its owner is looking at it already.
+/// `name` and `id` are what Windows calls the app. A browser may well show another page.
+/// shortcut: goes by the names, so one that isn't called like its app still shows, such as Outlook's "olk".
+pub fn is_in_front(program: &str, name: &str, id: &str) -> bool {
+    let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    // "WhatsApp.Root" is WhatsApp.
+    let program = plain(program.split('.').next().unwrap_or(""));
+    let from_browser = app_of(name, &mut vec![]).1;
+    !from_browser && program.len() >= 4 && (plain(name).contains(&program) || plain(id).contains(&program))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Other,
@@ -157,6 +168,18 @@ pub fn battery_icon(percent: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_in_front_says_nothing_new() {
+        let (discord, whatsapp) = (("Discord", "com.squirrel.Discord.Discord"), ("WhatsApp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"));
+        assert!(is_in_front("Discord", discord.0, discord.1));
+        assert!(is_in_front("WhatsApp.Root", whatsapp.0, whatsapp.1));
+        assert!(is_in_front("ms-teams", "Microsoft Teams", "MSTeams_8wekyb3d8bbwe!MSTeams"));
+        assert!(is_in_front("Code", "Visual Studio Code", "Microsoft.VisualStudioCode"));
+        assert!(!is_in_front("Discord", whatsapp.0, whatsapp.1));
+        assert!(!is_in_front("brave", "Brave", "Brave"));
+        assert!(!is_in_front("", discord.0, discord.1));
+    }
 
     #[test]
     fn knows_chat_apps_their_web_apps_and_their_sites() {

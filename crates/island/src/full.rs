@@ -32,6 +32,8 @@ pub enum Kind {
 #[derive(Default)]
 pub struct Full {
     open: Option<Open>,
+    /// The player whose music the year in music had paused.
+    hushed: Option<String>,
     /// When to see whether the owner is away. Only while music plays.
     pub look_at: Option<Instant>,
 }
@@ -56,6 +58,11 @@ impl Full {
     pub fn handle(&self) -> Option<HANDLE> {
         self.open.as_ref().map(|open| HANDLE(open.program.as_raw_handle()))
     }
+}
+
+/// Whether that's the player's program: the full-screen player, the screensaver or the year in music.
+pub fn is_player(app: &str) -> bool {
+    PLAYER.strip_suffix(".exe").is_some_and(|name| name.eq_ignore_ascii_case(app))
 }
 
 /// Whether the player is there. A copy that updated itself from 0.2.0 doesn't have it, as that one's
@@ -155,6 +162,11 @@ impl App {
 
     /// The player's own message. Any program could send one, so it only counts while the player is open.
     pub fn hear_full(&mut self, what: usize, with: isize) {
+        // The year in music's window isn't opened from here, so these two count without it. Anything could
+        // send them, and the most it gets is a pause or a play.
+        if what == PLAYER_HUSH || what == PLAYER_RESUME {
+            return self.hush(what == PLAYER_HUSH);
+        }
         let Some(open) = &mut self.full.open else { return };
         match what {
             PLAYER_READY => {
@@ -178,6 +190,21 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Pauses the music if it plays, and later plays it again if it was paused here and still is.
+    fn hush(&mut self, quiet: bool) {
+        let Some(playing) = self.playing.as_mut().filter(|_| self.music != Music::None) else { return };
+        let line = &mut playing.song.timeline;
+        if !presses(&mut self.full.hushed, &playing.song.process, line.playing, quiet) {
+            return;
+        }
+        // Taken as done at once, as the player says so only a moment later and the other may be asked first.
+        let now = ticks_now();
+        (line.position, line.updated) = (line.at(now), now);
+        line.playing = !quiet;
+        let _ = self.orders.send(Order::Press(Control::PlayPause));
+        self.dirty = true;
     }
 
     /// Moves the song there, from 0 to 1.
@@ -227,6 +254,17 @@ impl App {
     }
 }
 
+/// Whether to press play or pause, noting in `hushed` whose music was paused.
+fn presses(hushed: &mut Option<String>, process: &str, playing: bool, quiet: bool) -> bool {
+    if !quiet {
+        return hushed.take().is_some_and(|of| of == process) && !playing;
+    }
+    if playing {
+        *hushed = Some(process.into());
+    }
+    playing
+}
+
 /// Hands the player some bytes, which Windows copies over.
 fn give(window: HWND, what: usize, bytes: &[u8]) {
     let data = COPYDATASTRUCT { dwData: what, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
@@ -234,4 +272,31 @@ fn give(window: HWND, what: usize, bytes: &[u8]) {
     let data = LPARAM((&raw const data) as isize);
     // SAFETY: the bytes are only read, and live for the call. It gives up on a player that hangs.
     unsafe { SendMessageTimeoutW(window, WM_COPYDATA, from, data, SMTO_ABORTIFHUNG, 2000, None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_was_hushed_plays_again() {
+        let mut hushed = None;
+        // Nothing to pause, so nothing to resume.
+        assert!(!presses(&mut hushed, "Spotify", false, true) && !presses(&mut hushed, "Spotify", false, false));
+        assert!(presses(&mut hushed, "Spotify", true, true));
+        // Asked twice, it stays paused.
+        assert!(!presses(&mut hushed, "Spotify", false, true));
+        assert!(presses(&mut hushed, "Spotify", false, false));
+        assert!(!presses(&mut hushed, "Spotify", false, false));
+        // Played again by hand meanwhile, or another player by now.
+        for (process, playing) in [("Spotify", true), ("Music", false)] {
+            assert!(presses(&mut hushed, "Spotify", true, true));
+            assert!(!presses(&mut hushed, process, playing, false));
+        }
+    }
+
+    #[test]
+    fn the_players_program_is_known_by_its_name() {
+        assert!(is_player("rustedislet-player") && is_player("RustedIslet-Player") && !is_player("rustedislet") && !is_player(""));
+    }
 }

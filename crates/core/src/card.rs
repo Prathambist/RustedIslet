@@ -18,6 +18,8 @@ pub enum Control {
     Shelf(Part),
     /// The whole notice.
     Notice,
+    /// Puts the notice away.
+    Dismiss,
     /// The song over the whole screen.
     Full,
 }
@@ -33,6 +35,8 @@ pub enum TimerButton {
     Chosen,
     More,
     StartChosen,
+    /// Rounds of work and break.
+    Focus,
     Pause,
     /// Minutes more.
     Add(u8),
@@ -43,7 +47,7 @@ pub enum TimerButton {
 pub const TIMER_ROOM: f64 = 44.0;
 pub const TIMER_Y: f64 = 15.0;
 /// Each one's middle and width: for choosing a time, and while it counts.
-pub const CHOOSING: [(TimerButton, f64, f64); 7] = [
+pub const CHOOSING: [(TimerButton, f64, f64); 8] = [
     (TimerButton::Start(1), 42.0, 40.0),
     (TimerButton::Start(5), 86.0, 40.0),
     (TimerButton::Start(10), 130.0, 40.0),
@@ -51,6 +55,7 @@ pub const CHOOSING: [(TimerButton, f64, f64); 7] = [
     (TimerButton::Chosen, 209.0, 38.0),
     (TimerButton::More, 243.0, 30.0),
     (TimerButton::StartChosen, 290.0, 52.0),
+    (TimerButton::Focus, 350.0, 56.0),
 ];
 pub const COUNTING: [(TimerButton, f64, f64); 4] = [
     (TimerButton::Pause, 249.0, 30.0),
@@ -66,6 +71,14 @@ pub const SHELF_BUTTONS: [(f64, f64, f64); 2] = [(362.0, 25.0, 32.0), (38.0, BUT
 
 /// The one that fills the screen with the song, beside its title.
 pub const FULL_BUTTON: (f64, f64, f64) = (320.0, 48.0, 28.0);
+
+/// The narrowest and widest a notice is. In between it follows its words.
+pub const NOTICE_WIDTHS: (f64, f64) = (170.0, 340.0);
+/// Where its words start, and how much of its right end is the button's.
+pub const NOTICE_WORDS: f64 = 56.0;
+pub const NOTICE_END: f64 = 38.0;
+/// The middle of that button, from the right end, and how big it is.
+pub const CLOSE_BUTTON: (f64, f64) = (21.0, 22.0);
 
 /// The timer's button there, with `y` from the top of its room.
 pub fn timer_at(x: f64, y: f64, row: &[(TimerButton, f64, f64)]) -> Option<Control> {

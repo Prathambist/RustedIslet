@@ -28,30 +28,34 @@ use draw::{canvas, surfaces};
 use islet_core::alerts::{Battery, Change as News, LastNews, Warnings};
 use islet_core::bars::{BARS, follow};
 use full::{Full, Kind};
-use islet_core::card::{Control, FULL_BUTTON, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, pill_control_at, seek_at, timer_at};
+use islet_core::card::{Control, FULL_BUTTON, LYRICS, TIMER_BUTTONS, SHELF_BUTTONS, TIMER_ROOM, TimerButton, control_at, NOTICE_END, pill_control_at, seek_at, timer_at};
 use islet_core::clips::Clip;
 use islet_core::clock::{Clock, Now};
 use islet_core::dock::{self, Edge, Place, Span};
 use islet_core::files;
+use islet_core::focus::{self, Focus};
 use islet_core::lyrics::{Line, Wanted, clean, is_clip, plain, shift};
 use islet_core::motion::Motion;
+use islet_core::pets::Petting;
 use islet_core::pages::CLIPBOARD;
-use islet_core::playback::SECOND;
+use islet_core::playback::{LastSong, SECOND};
 use islet_core::release::Version;
-use islet_core::settings::{Change, Profile, Rule, Settings};
+use islet_core::pocket::Tab;
+use islet_core::settings::{Change, Profile, Rule, Settings, Shortcut};
 use islet_core::shelf::Part;
 use islet_core::smooth::{Bar, Carrier};
 use islet_core::stage::{LEAD, Stage, Style};
 use islet_core::state::{Inputs, Music, Surface, TimerShows, choose};
 use islet_core::timer::{Timer, whole_seconds};
-use islet_core::weather::Weather;
+use islet_core::weather::{RainSpell, Weather};
+use islet_core::year::open_on;
 use islet_core::history::Today;
 use islet_core::listening::Unsaved;
 use keep::Keeper;
 use menu::Row;
 use net::{Answer, Finder, Found, Question};
 use pocket::Pocket;
-use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_COLOUR, WM_PLAYER, WM_SAVE, WM_SETTINGS, WM_UPDATE, start_at_sign_in, starts_at_sign_in};
+use islet_shared::{ISLAND_WINDOW, SETTINGS, WM_COLOUR, WM_PLAYER, WM_SAVE, WM_SETTINGS, WM_UPDATE, local_now, start_at_sign_in, starts_at_sign_in};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,7 +67,7 @@ use tray::Tray;
 use watch::files::Dropped;
 use watch::front::Front;
 use watch::media::{Cover, Order, Song, Square};
-use watch::notices::{A_MOMENT, Notice, Notices, Opens, Wanted as WantedNotices, hide_popup, quiet};
+use watch::notices::{A_MOMENT, SOON, Notice, Notices, Opens, Wanted as WantedNotices, hide_popup, quiet};
 use watch::smooth::{Smooth, WM_SMOOTH, shows_levels};
 use watch::sound::Ears;
 use watch::taskbar::Taskbar;
@@ -76,10 +80,11 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
-use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
+use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -88,14 +93,18 @@ use windows::core::{BOOL, Error, HSTRING, Result, w};
 
 /// How long the volume shows.
 const LEVEL_SHOWS: Duration = Duration::from_millis(1400);
+/// How long another song's name shows.
+const SONG_SHOWS: Duration = Duration::from_millis(2500);
 /// How long a device that came or went shows, and a notice.
 const DEVICE_SHOWS: Duration = Duration::from_millis(2600);
 const NOTICE_SHOWS: Duration = Duration::from_millis(4500);
 /// How often batteries are read, and how long after a device connects, when it knows its own.
 const BATTERIES_EVERY: Duration = Duration::from_secs(5 * 60);
 const BATTERY_AFTER: Duration = Duration::from_secs(6);
-/// Windows shows no pop-up for some notifications, so it also looks this often.
+/// How often it looks for notifications if it can't tell when Windows gets one.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// It's told again this long after the last time.
+const WRITES_FOR: Duration = Duration::from_millis(250);
 /// Windows' pop-up of a notice the island took may appear or stay this long after it.
 const POPUP_LASTS: Duration = Duration::from_secs(8);
 /// How often to ask for a newer version, how long after the island starts, and how often to see
@@ -128,6 +137,8 @@ const WM_KEY: u32 = WM_APP + 4;
 const WM_FRONT: u32 = WM_APP + 5;
 /// The screen's brightness, in percent.
 const WM_BRIGHTNESS: u32 = WM_APP + 6;
+/// The screen went off (0), on (1) or dim (2).
+const WM_SCREEN: u32 = WM_APP + 15;
 /// The mouse did something on the tray icon.
 const WM_TRAY: u32 = WM_APP + 7;
 const WM_MENU: u32 = WM_APP + 8;
@@ -160,6 +171,8 @@ fn post(message: u32, w: usize, l: isize) {
 /// What the threads that look at notifications and devices have to say, with `WM_NEWS`.
 enum Heard {
     Notice(Notice),
+    /// The year in music there's enough for, if any, and its notice the first time.
+    Year(Option<i32>, Option<Notice>),
     /// Windows' pop-up was about something the island doesn't show.
     NothingTaken,
     Device(String, News),
@@ -228,11 +241,16 @@ struct App {
     view: Option<View>,
     /// The same behind the open clock, on days without music.
     card_view: Option<View>,
+    /// The pointer and the pet, and the time the card's picture of it was painted for.
+    petting: Petting,
+    painted_at: f64,
     /// Tells answers for this town from late ones for another.
     weather_id: u64,
     weather_at: Option<Instant>,
     /// When the view of it moves on.
     view_at: Option<Instant>,
+    /// Nobody can see it, so nothing is drawn and nothing moves until the screen is back.
+    screen_off: bool,
     clock: Clock,
     /// Whether the window is on the screen at all.
     visible: bool,
@@ -262,6 +280,10 @@ struct App {
     level: Level,
     /// Until when the volume or brightness shows.
     level_until: Option<Instant>,
+    /// Until when another song's name shows, and the song last heard.
+    song_until: Option<Instant>,
+    last_song: LastSong,
+    rain: RainSpell,
     /// Turns of the mouse wheel not yet acted on.
     turned: f32,
     brightness: Option<usize>,
@@ -287,6 +309,8 @@ struct App {
     notice_until: Option<Instant>,
     waiting: VecDeque<Notice>,
     timer: Timer,
+    /// The part of a focus session it's on, if it's one.
+    focus: Option<Focus>,
     /// What it read when last drawn.
     timer_read: i64,
     /// Whether the card shows the row for choosing a time, and the minutes chosen there.
@@ -419,11 +443,9 @@ fn main() -> Result<()> {
     // SAFETY: the window is live. Screens that can't say how bright they are just never do.
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        let _ = RegisterPowerSettingNotification(
-            window.into(),
-            &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
-            DEVICE_NOTIFY_WINDOW_HANDLE,
-        );
+        for setting in [&GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, &GUID_CONSOLE_DISPLAY_STATE] {
+            let _ = RegisterPowerSettingNotification(window.into(), setting, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
     }
     let profile = settings.performance.profile();
     let (found, answers) = channel();
@@ -458,9 +480,12 @@ fn main() -> Result<()> {
         outside: None,
         view: None,
         card_view: None,
+        petting: Petting::default(),
+        painted_at: 0.0,
         weather_id: 0,
         weather_at: None,
         view_at: None,
+        screen_off: false,
         clock: Clock::default(),
         visible: false,
         inside: false,
@@ -483,6 +508,9 @@ fn main() -> Result<()> {
         speakers: Speakers::open().ok(),
         level: Level::new(),
         level_until: None,
+        song_until: None,
+        last_song: LastSong::default(),
+        rain: RainSpell::default(),
         turned: 0.0,
         brightness: None,
         tray: demo.is_none().then(|| Tray::new(window)),
@@ -502,6 +530,7 @@ fn main() -> Result<()> {
         notice_until: None,
         waiting: VecDeque::new(),
         timer: Timer::Idle,
+        focus: None,
         timer_read: 0,
         timer_open: false,
         minutes: 15,
@@ -539,8 +568,10 @@ fn main() -> Result<()> {
     // Sets who gets the volume keys until a full-screen app comes.
     app.hide_or_return();
     if let Some(saved) = files::timer().filter(|_| watches) {
+        app.focus = focus::restore(&saved);
         app.set_timer(Timer::restore(&saved, ticks_now()));
         if app.timer == Timer::Idle {
+            app.focus = None;
             files::save_timer(None);
         }
     }
@@ -568,6 +599,8 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
                 if setting.PowerSetting == GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS {
                     // A DWORD, of which only the first byte can be more than 0.
                     post(WM_BRIGHTNESS, setting.Data[0].into(), 0);
+                } else if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                    post(WM_SCREEN, setting.Data[0].into(), 0);
                 }
                 return LRESULT(1);
             }
@@ -621,8 +654,8 @@ impl App {
             }
             while let Ok((id, found)) = self.answers.try_recv() {
                 match found {
-                    Found::Weather(weather) if id == self.weather_id => self.hear_weather(weather),
-                    Found::Weather(_) => {}
+                    Found::Weather(weather, ahead) if id == self.weather_id => self.hear_weather(weather, &ahead),
+                    Found::Weather(..) => {}
                     _ if id != self.search.id => {}
                     Found::Lyrics(lyrics) => self.hear_lyrics(lyrics),
                     Found::Cover(cover) => {
@@ -688,6 +721,10 @@ impl App {
                 self.reshape();
                 self.hover_again(now);
             }
+            if self.song_until.is_some_and(|at| now >= at) {
+                self.song_until = None;
+                self.reshape();
+            }
             if self.notice_until.is_some_and(|at| now >= at) {
                 if self.inside {
                     self.notice_until = Some(now + Duration::from_millis(500));
@@ -696,10 +733,9 @@ impl App {
                 }
             }
             if self.look_at.is_some_and(|at| now >= at) {
-                self.look_at = Some(now + LOOK_EVERY);
-                if !self.notices_wait() {
-                    self.look_for_notices(Duration::ZERO);
-                }
+                let watched = self.notices.as_mut().is_some_and(Notices::wait_again);
+                self.look_at = (!watched).then(|| now + LOOK_EVERY);
+                self.look_for_notices(Duration::ZERO, false);
             }
             if self.update_at.is_some_and(|at| now >= at) {
                 self.update_at = Some(now + UPDATES_EVERY);
@@ -720,7 +756,9 @@ impl App {
                 devices::read_batteries(&self.hears);
             }
             let ticks = ticks_now();
-            self.set_timer(self.timer.update(ticks));
+            let (timer, part) = focus::update(self.timer, self.focus, ticks);
+            self.focus = part;
+            self.set_timer(timer);
             let reading = whole_seconds(self.timer.left(ticks));
             self.dirty |= std::mem::replace(&mut self.timer_read, reading) != reading;
             let ringing = matches!(self.timer, Timer::Ringing { .. });
@@ -759,6 +797,7 @@ impl App {
                     self.tidy_shelf();
                 }
                 self.tell_evening();
+                self.tell_year();
             }
 
             if std::mem::take(&mut self.menu_wanted) {
@@ -776,7 +815,8 @@ impl App {
 
             let gap = last_frame.map_or(1.0 / 60.0, |at| (now - at).as_secs_f64()).min(0.05);
             self.carry();
-            let moving = self.motion.moving() || self.level.moving() || self.place.moving() || self.carrier.moving() || self.backdrop.moving() || !self.parked.scroll.settled();
+            let moves = self.motion.moving() || self.level.moving() || self.place.moving() || self.carrier.moving() || self.backdrop.moving() || !self.parked.scroll.settled();
+            let moving = moves && !self.screen_off;
             if moving {
                 self.place.step(gap);
                 self.carry_step(gap);
@@ -789,9 +829,9 @@ impl App {
             let singing = self.sing(gap);
             self.dirty |= singing | self.second_passed();
             self.dirty |= ringing;
-            let lively = lively || singing || ringing;
+            let lively = (lively || singing || ringing) && !self.screen_off;
             let rides = self.rides();
-            if (moving || lively || self.dirty) && !rides {
+            if (moving || lively || self.dirty) && !rides && !self.screen_off {
                 let only_bars = !moving && !self.dirty;
                 self.dirty = false;
                 self.show(only_bars);
@@ -822,6 +862,7 @@ impl App {
                 self.hover_change,
                 self.rests_at,
                 self.level_until,
+                self.song_until,
                 self.front.next,
                 self.search.at,
                 self.notice_until,
@@ -851,11 +892,18 @@ impl App {
                 _ => wait,
             };
             let folder = self.parked.screenshots.as_ref().map(|s| s.changed);
-            let handles: Vec<_> = folder.into_iter().chain(self.full.handle()).collect();
+            // Windows writes a dozen times for each, so it's left alone for a bit after the first.
+            let listens = self.settings.show_notices && self.look_at.is_none();
+            let written = self.notices.as_ref().filter(|_| listens).and_then(Notices::written);
+            let handles: Vec<_> = folder.into_iter().chain(written).chain(self.full.handle()).collect();
             // SAFETY: the handles are live; wakes for them, for any message or when the time is up.
             let woken = unsafe { MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
-            if folder.is_some() && woken == WAIT_OBJECT_0 {
+            let set = handles.get(woken.0.wrapping_sub(WAIT_OBJECT_0.0) as usize).copied();
+            if set.is_some() && set == folder {
                 self.new_screenshots();
+            } else if set.is_some() && set == written {
+                self.look_at = Some(Instant::now() + WRITES_FOR);
+                self.look_for_notices(SOON, false);
             }
         }
     }
@@ -880,6 +928,7 @@ impl App {
                 self.held_at = None;
                 self.point(false);
                 self.set_hot(None);
+                self.point_at_pet(None);
             }
             WM_LET_GO if !demo => self.let_go(),
             WM_STRIP => self.strip_moved(),
@@ -919,6 +968,7 @@ impl App {
                     self.show_level(LEVEL_SHOWS);
                 }
             }
+            WM_SCREEN => self.screen_off = message.wParam.0 == 0,
             WM_FRONT => {
                 self.front.stir(message.wParam.0 == 1);
                 if message.wParam.0 == 1 {
@@ -926,11 +976,15 @@ impl App {
                 }
             }
             WM_MENU => self.menu_wanted = true,
+            WM_HOTKEY => self.pocket_key(if message.wParam.0 == 0 { Tab::Clips } else { Tab::Screens }),
+            // Between two notices the next pop-up would flash if it wasn't hidden already.
+            WM_POPUP if message.wParam.0 == 0 && self.notice_until.is_some() => {}
             WM_POPUP if message.wParam.0 == 0 => self.cover_popup(false),
             WM_POPUP => {
-                if self.settings.show_notices && self.notices.is_some() && !self.notices_wait() {
-                    self.cover_popup(self.settings.hide_popups);
-                    self.look_for_notices(A_MOMENT);
+                let takes = self.settings.show_notices && self.notices.is_some() && !self.notices_wait();
+                self.cover_popup(takes && self.settings.hide_popups);
+                if takes {
+                    self.look_for_notices(A_MOMENT, true);
                 }
             }
             WM_SETTINGS if !demo => self.apply(files::settings()),
@@ -965,6 +1019,23 @@ impl App {
         self.look_at = s.show_notices.then_some(now);
         self.batteries_at = s.batteries.then(|| self.batteries_at.unwrap_or(now));
         self.watch_shelf();
+        self.watch_shortcuts();
+    }
+
+    /// Windows wakes the island for these, so nothing waits for them. Given up first, as they may have changed.
+    fn watch_shortcuts(&mut self) {
+        let with = self.settings.shelf_keys;
+        let (held, name) = if with == Some(Shortcut::WinAlt) { (MOD_WIN | MOD_ALT, "Win + Alt") } else { (MOD_ALT, "Alt") };
+        for (i, letter, keeps) in [(0, 'V', self.settings.keep_clips), (1, 'S', self.catches())] {
+            // SAFETY: this thread's own window. Giving up one it hasn't got just fails.
+            let taken = unsafe {
+                let _ = UnregisterHotKey(Some(self.window), i);
+                with.is_some() && keeps && RegisterHotKey(Some(self.window), i, held | MOD_NOREPEAT, letter as u32).is_err()
+            };
+            if taken {
+                self.add_notice(Notice::keys_taken(&format!("{name} + {letter}")));
+            }
+        }
     }
 
     /// The settings changed while the island runs.
@@ -986,6 +1057,9 @@ impl App {
         }
         if self.settings.pet != before.pet {
             self.card_view = None;
+        }
+        if self.settings.town != before.town {
+            self.rain = RainSpell::default();
         }
         if self.settings.town != before.town || self.settings.fahrenheit != before.fahrenheit {
             self.new_town();
@@ -1096,12 +1170,13 @@ impl App {
     fn reshape(&mut self) {
         self.make_room();
         let shelf = self.shelf_shows();
-        let shape = choose(Inputs {
+        let inputs = Inputs {
             hidden_for_app: self.hidden_for_app,
             shelf,
             hovering: self.hovering,
             level_showing: self.level_until.is_some(),
             notice_showing: self.notice_until.is_some(),
+            song_showing: false,
             timer: match self.timer {
                 Timer::Idle => TimerShows::No,
                 Timer::Ringing { .. } => TimerShows::Ringing,
@@ -1110,8 +1185,15 @@ impl App {
             music: self.music,
             idle_look: self.resting().0,
             music_look: self.settings.music,
-        });
-        let shape = self.dock(shape);
+        };
+        // A paused or stopped song isn't named any more.
+        let peeking = self.song_until.is_some()
+            && self.timer == Timer::Idle
+            && self.playing.as_ref().is_some_and(|p| p.song.timeline.playing);
+        let shape = match choose(Inputs { song_showing: peeking, ..inputs }) {
+            Surface::Music if peeking => self.dock_peek(choose(inputs)),
+            shape => self.dock(shape),
+        };
         self.motion.change(shape, Self::animates());
         self.settle();
     }
@@ -1125,12 +1207,13 @@ impl App {
 
     fn hear(&mut self, heard: Heard) {
         match heard {
+            Heard::Year(year, notice) => self.hear_year(year, notice),
             Heard::Notice(notice) => {
                 self.taken = Some(Instant::now());
                 self.add_notice(notice);
             }
             // Unless it's the pop-up of one that was taken before it appeared.
-            Heard::NothingTaken if self.taken.is_some_and(|at| at.elapsed() < POPUP_LASTS) => {}
+            Heard::NothingTaken if self.notice_until.is_some() || self.taken.is_some_and(|at| at.elapsed() < POPUP_LASTS) => {}
             Heard::NothingTaken => self.cover_popup(false),
             Heard::Device(name, news) => {
                 if !self.last_news.is_new(&name, news, Instant::now()) {
@@ -1188,12 +1271,12 @@ impl App {
         self.hidden_for_app || self.settings.follow_quiet && quiet()
     }
 
-    fn look_for_notices(&self, wait: Duration) {
+    fn look_for_notices(&self, wait: Duration, popup: bool) {
         let Some(notices) = &self.notices else { return };
         let s = &self.settings;
         // During Do Not Disturb they stay in Windows' list too.
         let remove = s.hide_popups && !quiet();
-        notices.look(wait, WantedNotices { from: s.notice_from, message: s.show_message, remove, scale: self.canvas.scale });
+        notices.look(wait, popup, WantedNotices { now: !self.notices_wait(), from: s.notice_from, message: s.show_message, remove, scale: self.canvas.scale });
     }
 
     /// Hides Windows' own pop-up while the island shows the same, or brings it back.
@@ -1217,7 +1300,11 @@ impl App {
             return;
         }
         let Some(notice) = self.waiting.pop_front() else { return };
-        self.notice = Some(Shown::new(notice));
+        let shown = Shown::new(notice);
+        self.motion.widen(surfaces::notice_width(&mut self.canvas, &shown), Self::animates());
+        self.notice = Some(shown);
+        // Its button may be elsewhere now.
+        self.set_hot(None);
         self.notice_until = Some(Instant::now() + NOTICE_SHOWS);
         self.hover_change = None;
         if self.motion.shape == Surface::Notice && Self::animates() {
@@ -1230,6 +1317,11 @@ impl App {
     }
 
     fn end_notice(&mut self) {
+        if let Some(Opens::Sent(sent)) = self.notice.as_mut().map(Shown::take_opens) {
+            sent.leave(!self.waiting.is_empty());
+            // Its pop-up may be late.
+            self.taken = Some(Instant::now());
+        }
         self.notice_until = None;
         self.next_notice();
         self.reshape();
@@ -1246,7 +1338,12 @@ impl App {
         let rings = matches!(timer, Timer::Ringing { .. }) && self.settings.timer_sound;
         self.alarm = rings.then(Alarm::start);
         self.timer_open &= timer != Timer::Idle;
-        files::save_timer(timer.save().as_deref());
+        if timer == Timer::Idle {
+            self.focus = None;
+        }
+        files::save_timer(focus::save(timer, self.focus, ticks_now()).as_deref());
+        // Painted again, also where it stands still, as the pet is up during breaks.
+        self.card_view = None;
         self.dirty = true;
         self.reshape();
     }
@@ -1254,9 +1351,13 @@ impl App {
     fn press_timer(&mut self, button: TimerButton) {
         const MINUTE: i64 = 60 * SECOND;
         let now = ticks_now();
+        if button == TimerButton::Focus {
+            self.focus = Some(Focus::FIRST);
+        }
         self.set_timer(match button {
             TimerButton::Start(minutes) => Timer::start(i64::from(minutes) * MINUTE, now),
             TimerButton::StartChosen => Timer::start(i64::from(self.minutes) * MINUTE, now),
+            TimerButton::Focus => Timer::start(Focus::FIRST.length(), now),
             TimerButton::Pause => self.timer.pause_or_resume(now),
             TimerButton::Add(minutes) => self.timer.add(i64::from(minutes) * MINUTE, now),
             TimerButton::Stop => Timer::Idle,
@@ -1269,6 +1370,11 @@ impl App {
                 return self.reshape();
             }
         });
+    }
+
+    /// Whether a focus session is in a break, or ringing into one.
+    fn on_break(&self) -> bool {
+        focus::on_break(self.timer, self.focus)
     }
 
     fn choose_minutes(&mut self, more: i32) {
@@ -1432,7 +1538,8 @@ impl App {
 
     /// Another app is full screen, or none, or its rule changed.
     fn hide_or_return(&mut self) {
-        self.hidden_for_app = self.full.shows() || self.front.app().is_some_and(|app| self.settings.hides_for(app));
+        // The year in music is a window of the player's that isn't opened from here, and always hides it.
+        self.hidden_for_app = self.full.shows() || self.front.app().is_some_and(|app| full::is_player(app) || self.settings.hides_for(app));
         // When the island can't appear, Windows shows its own pop-up.
         TAKE_KEYS.store(self.settings.take_volume_keys && !self.hidden_for_app, Ordering::Relaxed);
         if self.hidden_for_app {
@@ -1465,6 +1572,12 @@ impl App {
             (None, Some(playing)) => playing.song.timeline.playing = false,
             (None, None) => {}
         }
+        // Not under the pointer, where the taskbar's pill was just used to skip and its buttons are wanted.
+        if let Some(song) = self.playing.as_ref().map(|p| &p.song)
+            && self.last_song.another(&song.title, &song.artist, song.timeline.playing)
+        {
+            self.song_until = (self.settings.show_next_song && !self.inside).then(|| Instant::now() + SONG_SHOWS);
+        }
         self.follow_song();
         self.expect_away(Duration::ZERO);
         self.count(Instant::now());
@@ -1474,7 +1587,7 @@ impl App {
     /// Moves the bars with the sound, and says whether they need another frame.
     fn move_bars(&mut self, dt: f64) -> bool {
         let Some(playing) = &mut self.playing else { return false };
-        if !self.motion.shape.has_bars() {
+        if !self.motion.shape.has_bars() || self.screen_off {
             self.ears = None;
             playing.bars = [0.0; BARS];
             return false;
@@ -1526,7 +1639,9 @@ impl App {
         let (x, y) = self.on_card(place)?;
         let shape = self.motion.shape;
         if shape == Surface::Notice {
-            return Some(Control::Notice);
+            // All of its right end is the button, which is easier to hit than what's drawn.
+            let close = x >= self.motion.size_of(shape).0 - NOTICE_END;
+            return Some(if close { Control::Dismiss } else { Control::Notice });
         }
         if shape == Surface::MusicControls {
             // A timer takes their place.
@@ -1575,7 +1690,10 @@ impl App {
         }
         self.hold_moves(client(place));
         let at = self.on_card(place);
-        self.set_hot(self.control_under(place));
+        let under = self.control_under(place);
+        self.set_hot(under);
+        // Where something can be pressed, the pet isn't.
+        self.point_at_pet(at.filter(|_| under.is_none()));
         let Some(playing) = &mut self.playing else { return };
         if playing.seeking.is_some() {
             // If the button came up somewhere this window couldn't see, the drag is off.
@@ -1587,13 +1705,18 @@ impl App {
     fn press(&mut self, place: LPARAM) {
         if matches!(self.timer, Timer::Ringing { .. }) {
             // Anywhere on the island ends the alert, and does nothing else.
-            return self.set_timer(Timer::Idle);
+            let (timer, part) = focus::end_alert(self.timer, self.focus, ticks_now());
+            self.focus = part;
+            return self.set_timer(timer);
         }
         self.pressed = self.control_under(place);
         if self.press_draggable(client(place)) {
             return;
         }
-        self.hold(client(place));
+        // Held a little long, the close button still only closes.
+        if self.pressed != Some(Control::Dismiss) {
+            self.hold(client(place));
+        }
         let Some(playing) = &mut self.playing else { return };
         if playing.song.timeline.duration > 0 {
             playing.seeking = self.pressed.and_then(place_of);
@@ -1622,15 +1745,30 @@ impl App {
             Some(Control::Timer(button)) => return self.press_timer(button),
             Some(Control::Shelf(part)) => return self.press_shelf(part),
             Some(Control::Full) => return self.open_full(Kind::Player),
+            Some(Control::Dismiss) => {
+                // As the X on Windows' own pop-up, it takes the message out of Windows' list too.
+                if let Some(Opens::Sent(sent)) = self.notice.as_mut().map(Shown::take_opens) {
+                    sent.dismiss(!self.waiting.is_empty());
+                    self.taken = Some(Instant::now());
+                }
+                return self.end_notice();
+            }
             Some(Control::Notice) => {
-                let opens = self.notice.as_ref().map_or(Opens::Nothing, |n| n.notice.opens);
+                let opens = self.notice.as_mut().map_or(Opens::Nothing, Shown::take_opens);
+                // Its pop-up comes after the notice if others came at once, but not in Do Not Disturb.
+                let new = self.notice_until.is_some_and(|at| at > Instant::now() + NOTICE_SHOWS / 3);
+                let wait = if new && !quiet() { Duration::from_secs(3) } else { Duration::ZERO };
                 self.end_notice();
                 match opens {
                     Opens::Nothing => {}
-                    Opens::This(what) => open(&HSTRING::from(what)),
+                    Opens::Sent(sent) => {
+                        self.taken = Some(Instant::now());
+                        sent.open(wait);
+                    }
                     Opens::Shelf => self.open_shelf(true),
                     Opens::Update => run_settings(&["--install"]),
                     Opens::Settings(page) => run_settings(&["--page", page]),
+                    Opens::Year => islet_shared::show_year(),
                 }
                 return;
             }
@@ -1686,6 +1824,9 @@ impl App {
         }
         if !only_bars {
             self.paint_view();
+            if let Some(playing) = &mut self.playing {
+                playing.pet = self.settings.pet;
+            }
         }
         // Picked up, all of it is a little larger.
         let own_scale = self.canvas.scale;
@@ -1722,14 +1863,14 @@ impl App {
                 if self.motion.behind() * self.motion.behind_card() > 0.003 {
                     (today, artist) = (self.listened_today(), self.artist_today());
                 }
-                let sky = self.card_view.as_ref().map(|view| Behind { view, artist: None });
+                let sky = self.card_view.as_ref().map(|view| Behind { view, artist: None, pet: self.settings.pet.is_some() });
                 let scene = Scene {
                     motion: &self.motion,
                     clock: &self.clock,
                     music: playing.as_ref(),
                     level: &self.level,
                     notice: self.notice.as_ref(),
-                    timer: TimerView { timer: self.timer, minutes: self.minutes, alert: self.profile.alert },
+                    timer: TimerView { timer: self.timer, minutes: self.minutes, alert: self.profile.alert, focus: self.focus, on_break: self.on_break() },
                     hot: self.hot,
                     lyrics: self.lyrics.as_deref().map(|lines| (lines, &self.stage)),
                     now: ticks_now(),
@@ -1822,6 +1963,7 @@ impl App {
             /// Moves the lyrics to this many seconds later.
             Nudge(f64),
             Settings,
+            Year,
             Shelf,
             Clipboard,
             Fill(Kind),
@@ -1884,7 +2026,7 @@ impl App {
         rows.push(Row::default());
         let hides = self.settings.hide_in_fullscreen;
         rows.push(row("\u{ED1A}", "Hide in full-screen apps", hides, Choice::Change(Change::HideInFullscreen(!hides))));
-        if let Some(app) = self.front.app().filter(|app| !app.is_empty()) {
+        if let Some(app) = self.front.app().filter(|app| !app.is_empty() && !full::is_player(app)) {
             let names = ["Use default", "Always hide the island", "Always show the island"];
             let rules = Rule::ALL.into_iter().zip(names).map(|(rule, name)| {
                 row("", name, rule == self.settings.rule_for(app), Choice::Change(Change::Rule(app.to_string(), rule)))
@@ -1899,6 +2041,11 @@ impl App {
         }
         if self.settings.keep_clips {
             rows.push(row("\u{E8C8}", "Clipboard history", false, Choice::Clipboard));
+        }
+        // By the date now, so it's gone on 1 January without anything having to happen.
+        let year = open_on(local_now().date).filter(|y| self.has_player && self.keeper.year == Some(*y));
+        if let Some(year) = year {
+            rows.push(row("\u{E8D6}", &format!("Your {year} in music"), false, Choice::Year));
         }
         rows.push(row("\u{E713}", "Settings", false, Choice::Settings));
         rows.push(row("\u{E7E8}", "Quit", false, Choice::Quit));
@@ -1915,6 +2062,11 @@ impl App {
             }
             Some(Choice::Nudge(seconds)) => self.nudge(seconds),
             Some(Choice::Settings) => run_settings(&[]),
+            Some(Choice::Year) => {
+                self.back_to_work();
+                islet_shared::show_year();
+                return Ok(());
+            }
             Some(Choice::Shelf) => {
                 self.back_to_work();
                 self.open_shelf(true);

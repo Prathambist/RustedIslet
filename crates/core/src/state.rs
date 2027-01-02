@@ -64,7 +64,7 @@ impl Surface {
             Surface::LineMusic => (120.0, 10.0),
             Surface::Level => (264.0, 38.0),
             Surface::SmallLevel => (150.0, 30.0),
-            Surface::Notice => (370.0, 76.0),
+            Surface::Notice => (320.0, 54.0),
             Surface::ClockCard => (400.0, 150.0),
             Surface::MusicCard => (400.0, 172.0),
             Surface::Shelf => (380.0, 136.0),
@@ -107,6 +107,8 @@ pub struct Inputs {
     /// The volume or brightness just changed.
     pub level_showing: bool,
     pub notice_showing: bool,
+    /// Another song just came on.
+    pub song_showing: bool,
     pub timer: TimerShows,
     pub music: Music,
     /// The looks chosen for when nothing is happening, and for music.
@@ -136,6 +138,8 @@ pub fn choose(i: Inputs) -> Surface {
     if !i.level_showing {
         return match resting {
             _ if i.notice_showing => Surface::Notice,
+            // The pill with the name. A timer would take the name's place.
+            _ if i.song_showing && i.music == Music::Active && i.timer == TimerShows::No => Surface::Music,
             Surface::Hidden | Surface::TinyClock if i.timer != TimerShows::No => Surface::Timer,
             look => look,
         };
@@ -158,6 +162,7 @@ mod tests {
         hovering: false,
         level_showing: false,
         notice_showing: false,
+        song_showing: false,
         timer: TimerShows::No,
         music: Music::None,
         idle_look: Surface::Clock,
@@ -230,6 +235,23 @@ mod tests {
         }
         assert_eq!(choose(Inputs { hovering: true, ..notice }), Surface::ClockCard);
         assert_eq!(choose(Inputs { level_showing: true, ..notice }), Surface::Level);
+    }
+
+    #[test]
+    fn another_song_shows_its_name_for_a_moment_where_nothing_else_is_in_the_way() {
+        for music_look in [Surface::Music, Surface::SmallMusic, Surface::DiscMusic, Surface::TinyMusic, Surface::LineMusic] {
+            let song = Inputs { song_showing: true, music: Music::Active, music_look, ..REST };
+            assert_eq!(choose(song), Surface::Music);
+            assert_eq!(choose(Inputs { notice_showing: true, ..song }), Surface::Notice);
+            assert_eq!(choose(Inputs { hovering: true, ..song }), Surface::MusicCard);
+            assert_eq!(choose(Inputs { shelf: true, ..song }), Surface::Shelf);
+            assert_eq!(choose(Inputs { hidden_for_app: true, ..song }), Surface::Hidden);
+            // The level and the timer do as without it.
+            for other in [Inputs { level_showing: true, ..song }, Inputs { timer: TimerShows::Counting, ..song }] {
+                assert_eq!(choose(other), choose(Inputs { song_showing: false, ..other }));
+            }
+        }
+        assert_eq!(choose(Inputs { song_showing: true, ..REST }), Surface::Clock);
     }
 
     #[test]

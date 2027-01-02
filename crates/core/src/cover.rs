@@ -9,6 +9,11 @@ const HUES: usize = 18;
 /// The colour a cover is known by, made lighter to show on black. Pixels are grouped by hue and
 /// the strongest group wins, as an average of everything would be muddy.
 pub fn colour(pixels: &[u32], width: usize) -> u32 {
+    colours(pixels, width).0
+}
+
+/// That colour, and a second of another hue; the first again if the cover has no other.
+pub fn colours(pixels: &[u32], width: usize) -> (u32, u32) {
     let height = pixels.len() / width.max(1);
     let mut groups = [[0.0_f64; 4]; HUES]; // weight, then red, green and blue by weight
     for y in (0..height).step_by((height / 48).max(1)) {
@@ -31,10 +36,17 @@ pub fn colour(pixels: &[u32], width: usize) -> u32 {
     let score = |k: usize| beside(k).iter().map(|&i| groups[i][0]).sum::<f64>() + groups[k][0];
     let best = (0..HUES).fold(0, |best, k| if score(k) > score(best) { k } else { best });
     if score(best) <= 0.0 {
-        return lighter(NEUTRAL);
+        return (lighter(NEUTRAL), lighter(NEUTRAL));
     }
-    let sum = |part: usize| beside(best).iter().map(|&i| groups[i][part]).sum::<f64>();
-    lighter((1..4).fold(0xFF, |argb, part| argb << 8 | (sum(part) / sum(0)) as u32))
+    // Three groups or more away, so the two share no pixels, and enough of it to be more than a speck.
+    let second = (0..HUES)
+        .filter(|&k| k.abs_diff(best).min(HUES - k.abs_diff(best)) >= 3 && score(k) >= score(best) * 0.15)
+        .fold(best, |second, k| if second == best || score(k) > score(second) { k } else { second });
+    let average = |k: usize| {
+        let sum = |part: usize| beside(k).iter().map(|&i| groups[i][part]).sum::<f64>();
+        lighter((1..4).fold(0xFF, |argb, part| argb << 8 | (sum(part) / sum(0)) as u32))
+    };
+    (average(best), average(second))
 }
 
 fn lighter(argb: u32) -> u32 {
@@ -55,6 +67,21 @@ pub fn tone_between(argb: u32, lightness: f64, dullest: f64, brightest: f64) -> 
     let saturation = if range > 0.0 { (most - least) / range } else { 0.0 };
     let saturation = if saturation < 0.08 { saturation } else { saturation.clamp(dullest, brightest) };
     hsl(hue, saturation, lightness)
+}
+
+/// A colour to pass through from one to the other, as mixing two far-apart colours gives grey or mud.
+pub fn halfway(a: u32, b: u32, lightness: f64) -> u32 {
+    if a == b {
+        return tone(a, lightness);
+    }
+    let (from, to) = (hsv(channels(a)).0, hsv(channels(b)).0);
+    let turn = (to - from + 540.0) % 360.0 - 180.0; // the short way round
+    let mut hue = (from + turn / 2.0).rem_euclid(360.0);
+    // Between near opposites either way will do, so not the one through olive.
+    if turn.abs() > 120.0 && ((hue - 75.0 + 540.0) % 360.0 - 180.0).abs() < 90.0 {
+        hue = (hue + 180.0) % 360.0;
+    }
+    hsl(hue, 0.6, lightness)
 }
 
 /// For a song, artist or album without a picture: two colours worked out from its name, and its initials,
@@ -238,6 +265,29 @@ mod tests {
         let [r, _, b] = channels(colour(&picture(|x| if x % 2 == 0 { 0xFF00_0000 } else { 0xFFFF_FFFF }), 50));
         assert!((r - b).abs() < 20.0);
         colour(&[], 0); // nothing to read, but no crash
+    }
+
+    #[test]
+    fn a_second_colour_has_to_be_another_hue_and_more_than_a_speck() {
+        let (red, blue) = (0xFFDC_1E28, 0xFF1E_3CDC);
+        let (first, second) = colours(&picture(|x| if x < 30 { red } else { blue }), 50);
+        assert!(channels(first)[0] > channels(first)[2] && channels(second)[2] > channels(second)[0], "{first:X} {second:X}");
+        assert_eq!(first, colour(&picture(|x| if x < 30 { red } else { blue }), 50));
+        let speck = colours(&picture(|x| if x == 0 { blue } else { red }), 50);
+        assert_eq!(speck.0, speck.1);
+        for one in [red, 0xFF77_7777] {
+            let (first, second) = colours(&picture(|_| one), 50);
+            assert_eq!(first, second);
+        }
+    }
+
+    #[test]
+    fn halfway_is_never_grey_or_olive() {
+        let middle = |a, b| hsv(channels(halfway(a, b, 0.2))).0;
+        assert!((270.0..320.0).contains(&middle(0xFFFF_0000, 0xFF00_40FF))); // red and blue: through purple
+        assert!((200.0..260.0).contains(&middle(0xFF00_C040, 0xFFE0_20A0))); // green and pink: through blue
+        assert!((250.0..310.0).contains(&middle(0xFFEB_7A14, 0xFF0F_9E9A))); // orange and teal: not olive
+        assert_eq!(halfway(0xFF80_8080, 0xFF80_8080, 0.2), 0xFF33_3333);
     }
 
     #[test]

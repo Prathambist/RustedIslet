@@ -95,6 +95,16 @@ impl Writer {
         Ok(Self { factory, pen: Pen.into(), formats: vec![], coverage: vec![], fuller })
     }
 
+    /// How wide text is, on one line.
+    pub fn width(&mut self, text: &[u16], font: Font) -> Result<f32> {
+        // The one format that cuts nothing short, and there's room for any line.
+        let format = self.format(font, Align::Wrapped)?;
+        let mut size = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `size` is live.
+        unsafe { self.factory.CreateTextLayout(text, &format, f32::MAX, f32::MAX)?.GetMetrics(&mut size)? };
+        Ok(size.width)
+    }
+
     /// How high text is, on as many lines as it needs.
     pub fn height(&mut self, text: &[u16], font: Font, width: f32) -> Result<f32> {
         let format = self.format(font, Align::Wrapped)?;

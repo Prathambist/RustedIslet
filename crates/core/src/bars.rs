@@ -19,6 +19,8 @@ pub fn follow(shown: &mut [f64; BARS], levels: [f64; BARS], dt: f64) {
 pub struct Analyser {
     sound: Box<[f32; SAMPLES]>,
     next: usize,
+    /// How much of each sample counts: faded at both ends, so the cut itself isn't heard.
+    fade: Box<[f64; SAMPLES]>,
     work: Box<[(f64, f64); SAMPLES]>,
     peaks: [f64; BARS],
     loudest: f64,
@@ -26,7 +28,8 @@ pub struct Analyser {
 
 impl Default for Analyser {
     fn default() -> Self {
-        Self { sound: Box::new([0.0; SAMPLES]), next: 0, work: Box::new([(0.0, 0.0); SAMPLES]), peaks: [20.0; BARS], loudest: 20.0 }
+        let fade = Box::new(std::array::from_fn(|i| 0.5 - 0.5 * (TAU * i as f64 / (SAMPLES - 1) as f64).cos()));
+        Self { sound: Box::new([0.0; SAMPLES]), next: 0, fade, work: Box::new([(0.0, 0.0); SAMPLES]), peaks: [20.0; BARS], loudest: 20.0 }
     }
 }
 
@@ -39,9 +42,7 @@ impl Analyser {
     /// `dt` is the time since it was last asked, in seconds.
     pub fn levels(&mut self, samples_per_second: f64, dt: f64) -> [f64; BARS] {
         for (i, w) in self.work.iter_mut().enumerate() {
-            // Faded at both ends, so the cut itself isn't heard.
-            let fade = 0.5 - 0.5 * (TAU * i as f64 / (SAMPLES - 1) as f64).cos();
-            *w = (f64::from(self.sound[(self.next + i) % SAMPLES]) * fade, 0.0);
+            *w = (f64::from(self.sound[(self.next + i) % SAMPLES]) * self.fade[i], 0.0);
         }
         fft(&mut self.work[..]);
 

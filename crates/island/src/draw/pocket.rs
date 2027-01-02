@@ -19,7 +19,9 @@ pub struct PocketView<'a> {
     pub typing: bool,
     /// Under the pointer.
     pub hot: Option<Part>,
-    /// The text that was just copied again.
+    /// What the arrow keys are on.
+    pub chosen: Option<Part>,
+    /// The text or picture that was just copied again.
     pub copied: Option<usize>,
 }
 
@@ -29,6 +31,9 @@ const AGE: f64 = 52.0;
 const PAST: f64 = 6.0;
 /// How much of a long search fits.
 const SEEN: usize = 28;
+/// The thin line round what's chosen, and how far it stands off a picture.
+const CHOSEN: u32 = 0xB3FF_FFFF;
+const OFF: f64 = 3.0;
 
 /// Draws from where the canvas is placed, and doesn't clear it. `music` gives its colour, as in the island. A button `size` units wide, with a glyph for a screenshot or a text.
 pub fn button(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>, size: f64, radius: f64, screenshot: bool) {
@@ -67,7 +72,9 @@ pub fn window(canvas: &mut Canvas, look: Look, music: Option<&NowPlaying>, view:
     } else {
         for (i, picture) in view.pictures.iter().enumerate() {
             let part = Part::Picture(i);
-            thumbnail(canvas, picture.as_ref(), shows.area(part), view.hot == Some(part));
+            let chosen = view.chosen == Some(part);
+            let how = (view.hot == Some(part) || chosen, chosen, view.copied == Some(i));
+            thumbnail(canvas, picture.as_ref(), shows.area(part), how);
         }
     }
     canvas.clip(Rect { x: 0.0, y: 0.0, w, h }, 0.0);
@@ -132,8 +139,13 @@ fn texts(canvas: &mut Canvas, look: Look, view: &PocketView) {
         if shows <= 0.0 {
             continue;
         }
-        if view.hot == Some(part) {
-            canvas.fill(Rect { x: row.x - PAST, w: row.w + 2.0 * PAST, ..row }, CORNER, 0x24FF_FFFF, shows);
+        let lit = Rect { x: row.x - PAST, w: row.w + 2.0 * PAST, ..row };
+        let chosen = view.chosen == Some(part);
+        if view.hot == Some(part) || chosen {
+            canvas.fill(lit, CORNER, 0x24FF_FFFF, shows);
+        }
+        if chosen {
+            canvas.shade(lit, CORNER, true, &[(0.0, CHOSEN), (1.0, CHOSEN)], Some(1.0), shows);
         }
         canvas.text(&card.text, (REGULAR, 12.0), Rect { w: row.w - AGE, ..row }, Align::Left, WHITE, shows);
         if view.copied == Some(i) {
@@ -145,7 +157,7 @@ fn texts(canvas: &mut Canvas, look: Look, view: &PocketView) {
 }
 
 /// `picture` is a square as wide as the area, with the screenshot in its middle.
-fn thumbnail(canvas: &mut Canvas, picture: Option<&Picture>, (x, y, w, h): Area, over: bool) {
+fn thumbnail(canvas: &mut Canvas, picture: Option<&Picture>, (x, y, w, h): Area, (over, chosen, copied): (bool, bool, bool)) {
     let (top, bottom) = (PICTURES_TOP, BOTTOM);
     let (from, to) = (y.max(top), (y + h).min(bottom));
     if to - from < 1.0 {
@@ -177,6 +189,17 @@ fn thumbnail(canvas: &mut Canvas, picture: Option<&Picture>, (x, y, w, h): Area,
     }
     let (thick, argb) = if over { (1.5, 0xE6FF_FFFF) } else { (1.0, 0x33FF_FFFF) };
     canvas.shade(area, CORNER, true, &[(0.0, argb), (1.0, argb)], Some(thick), 1.0);
+    // Letters don't keep to the clip.
+    if copied && to - from > h * 0.7 {
+        canvas.fill(area, CORNER, 0xB000_0000, 1.0);
+        canvas.text(&utf16("Copied"), (SEMIBOLD, 12.0), area, Align::Centre, WHITE, 1.0);
+    }
+    // A line of its own round it, as the one under the pointer has a bright edge already.
+    if chosen {
+        canvas.clip(Rect { y: top - OFF, h: bottom - top + 2.0 * OFF, ..seen }, 0.0);
+        let round = Rect { x: area.x - OFF, y: area.y - OFF, w: area.w + 2.0 * OFF, h: area.h + 2.0 * OFF };
+        canvas.shade(round, CORNER + OFF, true, &[(0.0, CHOSEN), (1.0, CHOSEN)], Some(1.0), 1.0);
+    }
 }
 
 /// Shortened to the one line there is.
@@ -283,6 +306,7 @@ mod tests {
             query: "",
             typing: false,
             hot: None,
+            chosen: None,
             copied: None,
         };
         let draw = |look: Look, scale: f64, view: PocketView| {
@@ -308,6 +332,12 @@ mod tests {
                     draw(look, 1.5, PocketView { on: 0.4, ..screens(&all, 40.0) }),
                     draw(look, 1.5, PocketView { hot: Some(Part::Clear), ..clips(10.0) }),
                     draw(look, 1.5, PocketView { query: "something longer than the search has room for", ..nothing(Tab::Clips) }),
+                ],
+                // What the arrow keys are on, beside the one under the pointer.
+                vec![
+                    draw(look, 1.5, PocketView { hot: Some(Part::Picture(1)), chosen: Some(Part::Picture(0)), ..screens(&all, 0.0) }),
+                    draw(look, 1.5, PocketView { hot: Some(Part::Text(2)), chosen: Some(Part::Text(1)), typing: true, ..clips(0.0) }),
+                    draw(look, 1.5, PocketView { chosen: Some(Part::Picture(2)), copied: Some(2), ..screens(&all, 0.0) }),
                 ],
             ];
             sheet(&format!("{theme:?}"), walls, &rows);

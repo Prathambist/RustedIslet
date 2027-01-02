@@ -131,7 +131,7 @@ pub fn paint_scene(pixels: &mut [u32], w: usize, weather: &Weather, now: f64, cl
         for y in 0..horizon {
             for x in cx as i32 - 18..=cx as i32 + 18 {
                 let (dx, dy) = (f64::from(x) - cx, f64::from(y) - cy);
-                let d = dx.hypot(dy);
+                let d = apart(dx, dy);
                 let halo = (1.0 - d / 18.0).max(0.0);
                 let (colour, most) = if sun { (orb, 0.6) } else { (0x9DB4E8, 0.4) };
                 page.dot(x, y, colour, (halo * halo * 6.0 + bayer(x, y)).floor() / 6.0 * most * shining);
@@ -174,7 +174,7 @@ pub fn paint_scene(pixels: &mut [u32], w: usize, weather: &Weather, now: f64, cl
                 for (k, r) in radii.into_iter().enumerate() {
                     let dx = f64::from(x) - x0 - (k as f64 - 2.0) * 4.6 * scale;
                     let dy = f64::from(y) - y0 - (4.5 * scale - r * 0.75);
-                    let depth = r - dx.hypot(dy);
+                    let depth = r - apart(dx, dy);
                     if depth > inside {
                         (inside, up) = (depth, (dy + dx * 0.25) / r);
                     }
@@ -347,7 +347,7 @@ pub fn paint_scene(pixels: &mut [u32], w: usize, weather: &Weather, now: f64, cl
         }
         for y in -6..=6 {
             for x in -6..=6 {
-                let near = (1.0 - f64::from(x).hypot(f64::from(y)) / 6.0).max(0.0);
+                let near = (1.0 - apart(f64::from(x), f64::from(y)) / 6.0).max(0.0);
                 page.dot(tower + x, lantern + y, 0xFFE7A0, lamp * (0.75 - 0.4 * turn.abs()) * near * near);
             }
         }
@@ -525,6 +525,11 @@ impl Coast {
 
 pub(crate) fn bayer(x: i32, y: i32) -> f64 {
     BAYER[(y % 4 * 4 + (x & 3)) as usize & 15] / 16.0
+}
+
+/// How far apart two places are. `hypot` is several times slower, to be right for numbers far larger than these.
+pub(crate) fn apart(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
 }
 
 pub(crate) fn noise(x: f64, salt: i32) -> f64 {

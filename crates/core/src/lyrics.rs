@@ -212,6 +212,23 @@ impl Wanted {
         host.ends_with(".mzstatic.com").then(|| (host.into(), format!("/{}", path.replace("100x100bb", "300x300bb"))))
     }
 
+    /// Where the song's half-minute preview is, from an answer to `itunes`: only this song by this artist.
+    pub fn read_preview(&self, answer: &str) -> Option<(String, String)> {
+        let answer: Value = serde_json::from_str(answer).ok()?;
+        let word = |item: &Value, name: &str| item[name].as_str().unwrap_or("").to_string();
+        let mut found = answer["results"].as_array()?.iter().filter(|i| {
+            self.same_song(&word(i, "trackName")) && self.same_artist(&word(i, "artistName")) && !word(i, "previewUrl").is_empty()
+        });
+        let first = found.clone().next()?;
+        let song = found.find(|i| plain(&word(i, "trackName")) == plain(&self.title)).unwrap_or(first);
+        let address = word(song, "previewUrl");
+        let (host, path) = address.strip_prefix("https://")?.split_once('/')?;
+        // The address is put together again to be played, so nothing in the host may make it mean another.
+        let named = host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b));
+        (named && (host.ends_with(".itunes.apple.com") || host.ends_with(".mzstatic.com")))
+            .then(|| (host.into(), format!("/{path}")))
+    }
+
     fn same_song(&self, name: &str) -> bool {
         let (name, title) = (plain(name), plain(&self.title));
         !name.is_empty() && !title.is_empty() && (name.starts_with(&title) || title.starts_with(&name))
@@ -260,6 +277,20 @@ impl Wanted {
         let close = results.as_array()?.iter().filter_map(|item| Some((gap(item)?, item)));
         lines_of(close.min_by(|a, b| a.0.total_cmp(&b.0))?.1)
     }
+}
+
+/// Where Apple's catalogue is asked about an artist. Only the name goes.
+pub fn itunes_artist(name: &str) -> String {
+    format!("/search?media=music&entity=musicArtist&limit=5&term={}", escape(name))
+}
+
+/// The artist's genre from that answer, empty if the catalogue doesn't know. `None` if it isn't an answer.
+pub fn read_itunes_artist(name: &str, answer: &str) -> Option<String> {
+    let answer: Value = serde_json::from_str(answer).ok()?;
+    let wanted = plain(name);
+    let same = |item: &&Value| !wanted.is_empty() && item["artistName"].as_str().is_some_and(|by| plain(by) == wanted);
+    let mut found = answer["results"].as_array()?.iter().filter(same);
+    Some(found.find_map(|i| i["primaryGenreName"].as_str()).unwrap_or("").into())
 }
 
 pub(crate) fn escape(text: &str) -> String {
@@ -588,6 +619,41 @@ mod tests {
             assert_eq!(find(&[item("Decode", "Paramore", address)]), None, "{address}");
         }
         assert_eq!(wanted.read_itunes("<html>"), None);
+    }
+
+    #[test]
+    fn finds_the_preview_of_that_song_by_that_artist_and_only_on_apples_servers() {
+        let wanted = Wanted { artist: "Paramore".into(), title: "Decode".into(), album: String::new(), duration: 0, clip: false };
+        let item = |name: &str, by: &str, at: &str| serde_json::json!({ "trackName": name, "artistName": by, "previewUrl": at });
+        let find = |items: &[Value]| wanted.read_preview(&serde_json::json!({ "results": items }).to_string());
+        let good = "https://audio-ssl.itunes.apple.com/a/b.m4a";
+        let other = "https://is1-ssl.mzstatic.com/live.m4a";
+        let found = find(&[item("Decode", "Cover Band", other), item("Decode (Live)", "Paramore", other), item("Decode", "Paramore", good)]);
+        assert_eq!(found, Some(("audio-ssl.itunes.apple.com".into(), "/a/b.m4a".into())));
+        assert_eq!(find(&[item("Ignorance", "Paramore", good), item("Decode", "Cover Band", good)]), None);
+        for at in [
+            "http://audio-ssl.itunes.apple.com/a",
+            "https://itunes.apple.com.evil.example/a",
+            "https://evil.example#.mzstatic.com/a",
+            "https://evil.example?.itunes.apple.com/a",
+            "https://user@evil.mzstatic.com/a",
+            "",
+        ] {
+            assert_eq!(find(&[item("Decode", "Paramore", at)]), None, "{at}");
+        }
+        assert_eq!(wanted.read_preview("<html>"), None);
+    }
+
+    #[test]
+    fn an_artists_genre_is_theirs_alone() {
+        let answer = serde_json::json!({ "results": [
+            { "artistName": "Muse Tribute", "primaryGenreName": "Pop" },
+            { "artistName": "MUSE", "primaryGenreName": "Rock" },
+        ] });
+        assert_eq!(read_itunes_artist("Muse", &answer.to_string()).as_deref(), Some("Rock"));
+        assert_eq!(read_itunes_artist("Nobody", &answer.to_string()).as_deref(), Some(""));
+        assert_eq!(read_itunes_artist("Muse", "Too many requests"), None);
+        assert_eq!(itunes_artist("A & B"), "/search?media=music&entity=musicArtist&limit=5&term=A%20%26%20B");
     }
 
     #[test]

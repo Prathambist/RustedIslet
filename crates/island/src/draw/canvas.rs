@@ -51,7 +51,6 @@ impl Drop for Picture {
 }
 
 const PREMULTIPLIED_ARGB: i32 = 0xE200B;
-const OPAQUE_RGB: i32 = 0x22009;
 
 /// Sizes are in units; the scale turns them into pixels.
 pub struct Canvas {
@@ -180,6 +179,27 @@ impl Canvas {
         }
     }
 
+    /// Pixel art, `across` cells in a row, 0 showing nothing, with its middle at `x` and its foot at `bottom`. A cell
+    /// is about `cell` units, but a whole number of pixels, and begins on one, so it stays crisp.
+    pub fn blocks(&mut self, (x, bottom): (f64, f64), cells: &[u32], across: usize, cell: f64, opacity: f64) {
+        let (left, top, scale) = self.placed;
+        let each = (cell * scale).round().max(1.0);
+        let from = |start: f64, at: f64, cells: usize| (start + at * scale - cells as f64 * each).round() - start;
+        let (x, y) = (from(left, x, across) + across as f64 * each / 2.0, from(top, bottom, cells.len() / across));
+        let (x, y, each) = (x.round() / scale, y / scale, each / scale);
+        for (row, line) in cells.chunks(across).enumerate() {
+            let mut column = 0;
+            // Cells of one colour side by side are one shape, which is less work.
+            for run in line.chunk_by(|a, b| a == b) {
+                if run[0] != 0 {
+                    let area = Rect { x: x + column as f64 * each, y: y + row as f64 * each, w: run.len() as f64 * each, h: each };
+                    self.fill(area, 0.0, run[0], opacity);
+                }
+                column += run.len();
+            }
+        }
+    }
+
     /// A shape in colours that turn into each other, from the left or the top, each with its place
     /// from 0 to 1. With `edge` only a line along its inside, that thick.
     pub fn shade(&mut self, area: Rect, radius: f64, across: bool, colours: &[(f32, u32)], edge: Option<f64>, opacity: f64) {
@@ -210,39 +230,57 @@ impl Canvas {
         }
     }
 
-    /// A shape filled with a picture `across` cells wide, from its top left. Each cell is `size` units.
+    /// A shape filled with a picture `across` cells wide, from its top left. Each cell is `size` units, and they flow
+    /// into each other. Written straight into the pixels, as GDI+ takes about ten times as long.
     pub fn cells(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64) {
-        self.fill_with(area, radius, cells, across, size, opacity, InterpolationModeNearestNeighbor);
-    }
-
-    /// The same, but the cells flow into each other.
-    pub fn soft_cells(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64) {
-        self.fill_with(area, radius, cells, across, size, opacity, InterpolationModeBilinear);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fill_with(&mut self, area: Rect, radius: f64, cells: &[u32], across: usize, size: f64, opacity: f64, how: InterpolationMode) {
         let down = cells.len() / across.max(1);
         if down == 0 {
             return;
         }
-        self.fading(opacity);
-        self.round(area, radius);
-        let (across, down) = (across as i32, down as i32);
-        let (mut image, mut brush) = (null_mut(), null_mut());
-        // SAFETY: as above. The cells fill the size given, are only read and outlive the image, and what can't be
-        // made each call refuses as null.
-        unsafe {
-            GdipCreateBitmapFromScan0(across, down, across * 4, OPAQUE_RGB, Some(cells.as_ptr().cast_mut().cast()), &mut image);
-            GdipCreateTextureIA(image.cast(), self.fading, 0.0, 0.0, across as f32, down as f32, &mut brush);
-            GdipScaleTextureTransform(brush, size as f32, size as f32, MatrixOrderPrepend);
-            // Mirrored past its sides, so the soft ones don't mix with the opposite side.
-            GdipSetTextureWrapMode(brush, WrapModeTileFlipXY);
-            GdipSetInterpolationMode(self.graphics, how);
-            GdipFillPath(self.graphics, brush.cast(), self.path);
-            GdipSetInterpolationMode(self.graphics, InterpolationModeDefault);
-            GdipDeleteBrush(brush.cast());
-            GdipDisposeImage(image.cast());
+        let (x, y, scale) = self.placed;
+        let mut seen = RectF::default();
+        // SAFETY: as in `lit_text`, and `seen` is live.
+        let pixels = unsafe {
+            GdipGetVisibleClipBounds(self.graphics, &mut seen);
+            GdipFlush(self.graphics, FlushIntentionSync);
+            std::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize)
+        };
+        // The pixels from `a` to `b`, both in units, that the clip leaves. Those on the edge are in part.
+        let span = |start: f64, a: f64, b: f64, clip: f32, long: f32, most: i32| {
+            let clipped = |at: f32| (start + f64::from(at) * scale).round().clamp(0.0, f64::from(most));
+            let from = (start + a * scale).floor().max(clipped(clip));
+            from as usize..(start + b * scale).ceil().min(clipped(clip + long)).max(from) as usize
+        };
+        let columns = span(x, area.x, area.x + area.w, seen.X, seen.Width, self.width);
+        let rows = span(y, area.y, area.y + area.h, seen.Y, seen.Height, self.height);
+        // For each pixel the cell there, the next, and how far it is to that, of 256.
+        let spot = |at: usize, start: f64, count: usize| {
+            let at = ((at as f64 + 0.5 - start) / (scale * size) - 0.5).max(0.0);
+            let cell = (at as usize).min(count - 1);
+            (cell, (cell + 1).min(count - 1), (at.fract() * 256.0) as u32)
+        };
+        let spots: Vec<_> = columns.clone().map(|at| spot(at, x, across)).collect();
+        // How far a pixel is past where the corners begin, across or down.
+        let radius = (radius.min(area.w.min(area.h) / 2.0).max(0.0) * scale) as f32;
+        let past = |at: usize, start: f64, from: f64, long: f64| {
+            let middle = (start + (from + long / 2.0) * scale) as f32;
+            (at as f32 + 0.5 - middle).abs() - ((long / 2.0 * scale) as f32 - radius)
+        };
+        let sides: Vec<f32> = columns.clone().map(|at| past(at, x, area.x, area.w)).collect();
+        let shows = opacity.clamp(0.0, 1.0) as f32 * 256.0;
+        let mut line = vec![0; across];
+        for row in rows {
+            let (upper, lower, part) = spot(row, y, down);
+            for (i, cell) in line.iter_mut().enumerate() {
+                *cell = mix(cells[upper * across + i], cells[lower * across + i], part);
+            }
+            let below = past(row, y, area.y, area.h);
+            let pixels = &mut pixels[row * self.width as usize..][columns.clone()];
+            for ((pixel, &(left, right, part)), &side) in pixels.iter_mut().zip(&spots).zip(&sides) {
+                let out = if side > 0.0 && below > 0.0 { side.hypot(below) } else { side.max(below) } - radius;
+                let covers = ((0.5 - out).clamp(0.0, 1.0) * shows) as u32;
+                *pixel = mix(*pixel, mix(line[left], line[right], part) | 0xFF00_0000, covers);
+            }
         }
     }
 
@@ -348,6 +386,11 @@ impl Canvas {
         self.lit_text(text, font, area, align, fade(argb, opacity), 1.0, Light::default());
     }
 
+    /// How wide text is, on one line.
+    pub fn text_width(&mut self, text: &[u16], font: Font) -> f64 {
+        self.writer.width(text, font).map_or(0.0, f64::from)
+    }
+
     /// How high text is, on as many lines as it needs.
     pub fn text_height(&mut self, text: &[u16], font: Font, width: f64) -> f64 {
         self.writer.height(text, font, width as f32).map_or(0.0, f64::from)
@@ -426,4 +469,45 @@ impl Drop for Canvas {
 pub fn fade(argb: u32, opacity: f64) -> u32 {
     let alpha = f64::from(argb >> 24) * opacity.clamp(0.0, 1.0);
     (alpha as u32) << 24 | argb & 0xFF_FFFF
+}
+
+/// From one colour to another, `part` of 256 of the way.
+fn mix(from: u32, to: u32, part: u32) -> u32 {
+    const EVERY_OTHER: u32 = 0xFF_00FF;
+    let half = |a: u32, b: u32| (a & EVERY_OTHER) * (256 - part) + (b & EVERY_OTHER) * part;
+    half(from, to) >> 8 & EVERY_OTHER | half(from >> 8, to >> 8) & !EVERY_OTHER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_fills_the_same_shape_as_a_colour_and_keeps_to_the_clip() {
+        start().unwrap();
+        let area = Rect { x: 3.0, y: 2.0, w: 50.0, h: 30.0 };
+        let drawn = |picture: bool, opacity: f64, clip: Option<Rect>| {
+            let mut canvas = Canvas::new(60.0, 40.0, 1.25).unwrap();
+            canvas.clear((0.0, 0.0));
+            if let Some(clip) = clip {
+                canvas.wipe(clip);
+            }
+            match picture {
+                true => canvas.cells(area, 12.0, &[0xC0_8040; 60 * 40], 60, 1.0, opacity),
+                false => canvas.fill(area, 12.0, 0xFFC0_8040, opacity),
+            }
+            // SAFETY: `canvas` is live, and nothing else touches its pixels once flushed.
+            unsafe {
+                GdipFlush(canvas.graphics, FlushIntentionSync);
+                std::slice::from_raw_parts(canvas.pixels, (canvas.width * canvas.height) as usize).to_vec()
+            }
+        };
+        for (opacity, clip) in [(1.0, None), (0.4, None), (1.0, Some(Rect { x: 20.0, y: 8.0, w: 9.0, h: 50.0 }))] {
+            for (ours, theirs) in drawn(true, opacity, clip).into_iter().zip(drawn(false, opacity, clip)) {
+                let apart = ours.to_le_bytes().into_iter().zip(theirs.to_le_bytes()).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                // GDI+ has only a few steps along a round edge.
+                assert!(if theirs == 0 || theirs >> 24 == 255 { apart < 64 } else { apart < 90 }, "{ours:08X} {theirs:08X}");
+            }
+        }
+    }
 }
